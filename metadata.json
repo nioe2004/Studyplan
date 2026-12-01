@@ -1,0 +1,6 @@
+{
+  "name": "MedPlan Studio — Pianificatore Esami Universitari",
+  "description": "Applicazione in italiano per la programmazione dinamica dello studio universitario, con calendario esami, calcolo automatico delle pagine e ripetizioni, rimodulazione giornaliera, timer Pomodoro e quaderno argomenti e note d'esame.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
