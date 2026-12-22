@@ -214,7 +214,10 @@ export function computeLocalToCloudMigrationPlan(params: {
 /**
  * Restituisce un messaggio italiano chiaro e azionabile per gli errori di accesso Google.
  */
-export function formatFirebaseAuthErrorItalian(error: unknown): string {
+export function formatFirebaseAuthErrorItalian(
+  error: unknown,
+  currentHostname?: string
+): string {
   const code =
     typeof error === 'object' && error !== null && 'code' in error
       ? String((error as { code?: unknown }).code || '')
@@ -227,7 +230,13 @@ export function formatFirebaseAuthErrorItalian(error: unknown): string {
     return 'Accesso con Google annullato prima del completamento. Riprova quando sei pronto.';
   }
   if (code === 'auth/unauthorized-domain') {
-    return 'Dominio non autorizzato su Firebase Authentication. Apri l’app dall’URL autorizzato o verifica la configurazione Firebase.';
+    const host =
+      currentHostname ??
+      (typeof window !== 'undefined' ? window.location.hostname : '');
+    if (host) {
+      return `Dominio "${host}" non ancora autorizzato su Firebase Authentication. Aggiungi "${host}" in Firebase Console → Authentication → Impostazioni → Domini autorizzati e riprova.`;
+    }
+    return 'Dominio non autorizzato su Firebase Authentication. Aggiungi l’URL dell’app in Firebase Console → Authentication → Impostazioni → Domini autorizzati.';
   }
   if (code === 'auth/network-request-failed') {
     return 'Connessione di rete assente o instabile. Verifica internet e riprova l’accesso con Google.';

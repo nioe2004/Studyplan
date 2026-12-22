@@ -99,4 +99,11 @@ test('formatFirebaseAuthErrorItalian maps popup and network errors cleanly', () 
     formatFirebaseAuthErrorItalian({ code: 'auth/network-request-failed' }),
     /rete/i
   );
+  assert.match(
+    formatFirebaseAuthErrorItalian(
+      { code: 'auth/unauthorized-domain' },
+      'example.run.app'
+    ),
+    /example\.run\.app.*Domini autorizzati/i
+  );
 });
