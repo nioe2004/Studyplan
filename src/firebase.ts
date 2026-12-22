@@ -13,7 +13,10 @@ import {
   query,
   where,
   limit,
+  orderBy,
+  onSnapshot,
   serverTimestamp,
+  type Unsubscribe,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 import type { Exam, WeeklyCapacityMap } from './utils/studyPlanner';
@@ -25,6 +28,11 @@ import {
   type FriendshipRecord,
   buildDeterministicFriendshipId,
 } from './utils/friendships';
+import type {
+  StudyRoom,
+  StudyRoomMessage,
+  StudyRoomParticipant,
+} from './utils/studyRooms';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -693,3 +701,206 @@ export async function loadFriendSharedStudyPlan(
     exams,
   };
 }
+
+// --- Stanze Studio Insieme in Tempo Reale (Firestore onSnapshot) ---
+
+export function subscribeCloudStudyRooms(
+  uid: string,
+  onRooms: (rooms: StudyRoom[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const path = 'studyRooms';
+  const q = query(
+    collection(db, path),
+    where('participantIds', 'array-contains', uid),
+    limit(20)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const rooms: StudyRoom[] = [];
+      snap.forEach((docSnap) => {
+        const d = docSnap.data();
+        const participantIds = Array.isArray(d.participantIds)
+          ? d.participantIds.map(String)
+          : [];
+        rooms.push({
+          id: docSnap.id,
+          hostId: String(d.hostId || ''),
+          title: String(d.title || 'Sessione di Studio'),
+          participantIds,
+          participants:
+            (d.participants as Record<string, StudyRoomParticipant>) || {},
+          timerStatus:
+            d.timerStatus === 'running' ||
+            d.timerStatus === 'paused' ||
+            d.timerStatus === 'completed'
+              ? d.timerStatus
+              : 'idle',
+          timerMode: String(d.timerMode || 'Pomodoro 25m'),
+          durationMinutes: Number(d.durationMinutes || 25),
+          timerRemainingSeconds: Number(d.timerRemainingSeconds ?? 1500),
+          timerStartedAtMs: Number(d.timerStartedAtMs || 0),
+          roomStatus: d.roomStatus === 'ended' ? 'ended' : 'active',
+          createdAt: new Date().toISOString().slice(0, 10),
+          source: 'cloud',
+        });
+      });
+      rooms.sort((a, b) => {
+        if (a.roomStatus !== b.roomStatus) {
+          return a.roomStatus === 'active' ? -1 : 1;
+        }
+        return b.id.localeCompare(a.id);
+      });
+      onRooms(rooms);
+    },
+    (error) => {
+      if (onError) onError(error);
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch {
+        // Logged via handleFirestoreError
+      }
+    }
+  );
+}
+
+export function subscribeCloudRoomMessages(
+  roomId: string,
+  onMessages: (messages: StudyRoomMessage[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const safeRoomId = sanitizeId(roomId);
+  const path = `studyRooms/${safeRoomId}/messages`;
+  const q = query(
+    collection(db, 'studyRooms', safeRoomId, 'messages'),
+    orderBy('createdAt', 'asc'),
+    limit(60)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const msgs: StudyRoomMessage[] = [];
+      snap.forEach((docSnap) => {
+        const d = docSnap.data();
+        const tsMs =
+          d.createdAt && typeof d.createdAt.toMillis === 'function'
+            ? d.createdAt.toMillis()
+            : Date.now();
+        const dt = new Date(tsMs);
+        const timeLabel = `${String(dt.getHours()).padStart(2, '0')}:${String(
+          dt.getMinutes()
+        ).padStart(2, '0')}`;
+        msgs.push({
+          id: docSnap.id,
+          roomId: safeRoomId,
+          senderId: String(d.senderId || ''),
+          senderName: String(d.senderName || 'Studente'),
+          text: String(d.text || ''),
+          kind: d.kind === 'checkin' ? 'checkin' : 'chat',
+          createdAtMs: tsMs,
+          timeLabel,
+        });
+      });
+      onMessages(msgs);
+    },
+    (error) => {
+      if (onError) onError(error);
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch {
+        // Logged via handleFirestoreError
+      }
+    }
+  );
+}
+
+export async function createCloudStudyRoom(room: StudyRoom): Promise<void> {
+  const safeRoomId = sanitizeId(room.id);
+  const path = `studyRooms/${safeRoomId}`;
+  try {
+    await setDoc(doc(db, 'studyRooms', safeRoomId), {
+      hostId: sanitizeId(room.hostId),
+      title: clampString(room.title, 120) || 'Sessione di Studio',
+      participantIds: room.participantIds.map(sanitizeId).slice(0, 10),
+      participants: room.participants,
+      timerStatus: room.timerStatus,
+      timerMode: clampString(room.timerMode, 40) || 'Pomodoro 25m',
+      durationMinutes: Math.min(240, Math.max(1, Math.round(room.durationMinutes || 25))),
+      timerRemainingSeconds: Math.min(
+        14400,
+        Math.max(0, Math.round(room.timerRemainingSeconds || 0))
+      ),
+      timerStartedAtMs: Math.max(0, Math.round(room.timerStartedAtMs || 0)),
+      roomStatus: 'active',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateCloudStudyRoom(
+  roomId: string,
+  room: StudyRoom
+): Promise<void> {
+  const safeRoomId = sanitizeId(roomId);
+  const path = `studyRooms/${safeRoomId}`;
+  try {
+    await updateDoc(doc(db, 'studyRooms', safeRoomId), {
+      title: clampString(room.title, 120) || 'Sessione di Studio',
+      participants: room.participants,
+      timerStatus: room.timerStatus,
+      timerMode: clampString(room.timerMode, 40) || 'Pomodoro 25m',
+      durationMinutes: Math.min(240, Math.max(1, Math.round(room.durationMinutes || 25))),
+      timerRemainingSeconds: Math.min(
+        14400,
+        Math.max(0, Math.round(room.timerRemainingSeconds || 0))
+      ),
+      timerStartedAtMs: Math.max(0, Math.round(room.timerStartedAtMs || 0)),
+      roomStatus: room.roomStatus === 'ended' ? 'ended' : 'active',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteCloudStudyRoom(roomId: string): Promise<void> {
+  const safeRoomId = sanitizeId(roomId);
+  const path = `studyRooms/${safeRoomId}`;
+  try {
+    await deleteDoc(doc(db, 'studyRooms', safeRoomId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function postCloudStudyRoomMessage(
+  roomId: string,
+  msg: {
+    id: string;
+    senderId: string;
+    senderName: string;
+    text: string;
+    kind: 'chat' | 'checkin';
+  }
+): Promise<void> {
+  const safeRoomId = sanitizeId(roomId);
+  const safeMsgId = sanitizeId(msg.id);
+  const path = `studyRooms/${safeRoomId}/messages/${safeMsgId}`;
+  try {
+    await setDoc(doc(db, 'studyRooms', safeRoomId, 'messages', safeMsgId), {
+      roomId: safeRoomId,
+      senderId: sanitizeId(msg.senderId),
+      senderName: clampString(msg.senderName, 160) || 'Studente',
+      text: clampString(msg.text, 400),
+      kind: msg.kind === 'checkin' ? 'checkin' : 'chat',
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+

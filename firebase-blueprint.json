@@ -401,6 +401,104 @@
         }
       },
       "required": ["ownerId", "examId", "examTitle", "date", "startedAt", "durationMinutes", "pagesCompleted", "topicsStudied", "mode", "createdAt"]
+    },
+    "StudyRoom": {
+      "title": "StudyRoom",
+      "description": "Stanza di studio condivisa in tempo reale tra amici accettati, con timer sincronizzato, stato live dei partecipanti e obiettivi di sessione.",
+      "type": "object",
+      "properties": {
+        "hostId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "participantIds": {
+          "type": "array",
+          "description": "Lista limitata (1-10) di UID partecipanti autorizzati (host + amici accettati)"
+        },
+        "participants": {
+          "type": "object",
+          "description": "Mappa UID -> stato partecipante (nome, corso, esame in studio, obiettivo, stato, pagine/esercizi svolti)"
+        },
+        "timerStatus": {
+          "type": "string",
+          "enum": ["idle", "running", "paused", "completed"]
+        },
+        "timerMode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "durationMinutes": {
+          "type": "number",
+          "description": "Durata blocco timer in minuti (1-240)"
+        },
+        "timerRemainingSeconds": {
+          "type": "number",
+          "description": "Secondi rimanenti al momento dell'ultimo cambio stato timer (0-14400)"
+        },
+        "timerStartedAtMs": {
+          "type": "number",
+          "description": "Timestamp epoch in ms di avvio timer (0 se non in esecuzione)"
+        },
+        "roomStatus": {
+          "type": "string",
+          "enum": ["active", "ended"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["hostId", "title", "participantIds", "participants", "timerStatus", "timerMode", "durationMinutes", "timerRemainingSeconds", "timerStartedAtMs", "roomStatus", "createdAt", "updatedAt"]
+    },
+    "StudyRoomMessage": {
+      "title": "StudyRoomMessage",
+      "description": "Messaggio o check-in di avanzamento pubblicato da un partecipante all'interno di una stanza di studio condivisa.",
+      "type": "object",
+      "properties": {
+        "roomId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "senderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "senderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["chat", "checkin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["roomId", "senderId", "senderName", "text", "kind", "createdAt"]
     }
   },
   "firestore": {
@@ -427,6 +525,14 @@
     "/friendships/{friendshipId}": {
       "schema": { "$ref": "#/entities/Friendship" },
       "description": "Richieste di amicizia e relazioni accettate tra studenti (ID deterministico uidMin_uidMax)."
+    },
+    "/studyRooms/{roomId}": {
+      "schema": { "$ref": "#/entities/StudyRoom" },
+      "description": "Stanze di studio condivise in tempo reale accessibili esclusivamente ai partecipanti invitati."
+    },
+    "/studyRooms/{roomId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/StudyRoomMessage" },
+      "description": "Bacheca messaggi e check-in rapidi di sessione visibili solo ai partecipanti della stanza."
     }
   }
 }

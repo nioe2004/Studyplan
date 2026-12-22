@@ -38,6 +38,14 @@ import {
   canViewStudyPlan,
 } from './utils/friendships';
 import {
+  StudyRoom,
+  StudyRoomMessage,
+  ParticipantStudyStatus,
+  applyRoomTimerTransition,
+  appendRoomMessageIdempotent,
+  createStudyRoomObject,
+} from './utils/studyRooms';
+import {
   auth,
   googleProvider,
   loadCloudAccountData,
@@ -53,22 +61,59 @@ import {
   respondToCloudFriendRequest,
   removeCloudFriendship,
   loadFriendSharedStudyPlan,
+  subscribeCloudStudyRooms,
+  subscribeCloudRoomMessages,
+  createCloudStudyRoom,
+  updateCloudStudyRoom,
+  deleteCloudStudyRoom,
+  postCloudStudyRoomMessage,
 } from './firebase';
 import { DailyOverviewView } from './components/DailyOverviewView';
 import { CalendarScheduleView } from './components/CalendarScheduleView';
 import { ExamsManagerView } from './components/ExamsManagerView';
 import { TopicNotesView } from './components/TopicNotesView';
 import { StudyLogChartsView } from './components/StudyLogChartsView';
+import { StudyTogetherView } from './components/StudyTogetherView';
 import { AccountManagerView } from './components/AccountManagerView';
 import { NewExamModal } from './components/NewExamModal';
 import { FriendStudyPlanModal } from './components/FriendStudyPlanModal';
 
-type ActiveTab = 'oggi' | 'calendario' | 'esami' | 'quaderno' | 'registro' | 'account';
+type ActiveTab = 'oggi' | 'calendario' | 'esami' | 'quaderno' | 'registro' | 'aula' | 'account';
 
 const LEGACY_EXAMS_KEY = 'medplan_studio_exams_v1';
 const ACCOUNTS_STORAGE_KEY = 'medplan_studio_accounts_v2';
 const ACTIVE_ACCOUNT_KEY = 'medplan_studio_active_account_v2';
 const FRIENDSHIPS_STORAGE_KEY = 'medplan_studio_friendships_v1';
+const STUDY_ROOMS_STORAGE_KEY = 'medplan_studio_rooms_v1';
+const STUDY_ROOM_MESSAGES_STORAGE_KEY = 'medplan_studio_room_messages_v1';
+
+function loadInitialLocalStudyRooms(): StudyRoom[] {
+  try {
+    const saved = window.localStorage.getItem(STUDY_ROOMS_STORAGE_KEY);
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {
+    // Fallback
+  }
+  return [];
+}
+
+function loadInitialLocalRoomMessages(): Record<string, StudyRoomMessage[]> {
+  try {
+    const saved = window.localStorage.getItem(STUDY_ROOM_MESSAGES_STORAGE_KEY);
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, StudyRoomMessage[]>;
+      }
+    }
+  } catch {
+    // Fallback
+  }
+  return {};
+}
 
 function normalizeAccount(acc: StudentAccount): StudentAccount {
   return {
@@ -189,6 +234,21 @@ export default function App() {
   );
   const [cloudFriendships, setCloudFriendships] = useState<FriendshipRecord[]>([]);
 
+  // Stato Aula Studio Insieme (Locale multi-scheda + Cloud real-time onSnapshot)
+  const [localStudyRooms, setLocalStudyRooms] = useState<StudyRoom[]>(() =>
+    loadInitialLocalStudyRooms()
+  );
+  const [localRoomMessages, setLocalRoomMessages] = useState<
+    Record<string, StudyRoomMessage[]>
+  >(() => loadInitialLocalRoomMessages());
+  const [cloudStudyRooms, setCloudStudyRooms] = useState<StudyRoom[]>([]);
+  const [cloudRoomMessages, setCloudRoomMessages] = useState<StudyRoomMessage[]>([]);
+  const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
+  const [preselectedRoomFriendId, setPreselectedRoomFriendId] = useState<string | null>(null);
+  const [accountInitialSubTab, setAccountInitialSubTab] = useState<'profiles' | 'friends'>(
+    'profiles'
+  );
+
   const activeAccount = useMemo(
     () => accounts.find((a) => a.id === activeAccountId) || accounts[0],
     [accounts, activeAccountId]
@@ -267,6 +327,60 @@ export default function App() {
       // Ignore
     }
   }, [localFriendships]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        STUDY_ROOMS_STORAGE_KEY,
+        JSON.stringify(localStudyRooms)
+      );
+    } catch {
+      // Ignore
+    }
+  }, [localStudyRooms]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        STUDY_ROOM_MESSAGES_STORAGE_KEY,
+        JSON.stringify(localRoomMessages)
+      );
+    } catch {
+      // Ignore
+    }
+  }, [localRoomMessages]);
+
+  // Sincronizzazione real-time cross-tab per sessioni Studio Insieme e amicizie locali
+  useEffect(() => {
+    const handleStorageSync = (e: StorageEvent) => {
+      if (e.key === STUDY_ROOMS_STORAGE_KEY && e.newValue) {
+        try {
+          const parsed = JSON.parse(e.newValue);
+          if (Array.isArray(parsed)) setLocalStudyRooms(parsed);
+        } catch {
+          // Ignore malformed storage payload
+        }
+      } else if (e.key === STUDY_ROOM_MESSAGES_STORAGE_KEY && e.newValue) {
+        try {
+          const parsed = JSON.parse(e.newValue);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            setLocalRoomMessages(parsed as Record<string, StudyRoomMessage[]>);
+          }
+        } catch {
+          // Ignore
+        }
+      } else if (e.key === FRIENDSHIPS_STORAGE_KEY && e.newValue) {
+        try {
+          const parsed = JSON.parse(e.newValue);
+          if (Array.isArray(parsed)) setLocalFriendships(parsed);
+        } catch {
+          // Ignore
+        }
+      }
+    };
+    window.addEventListener('storage', handleStorageSync);
+    return () => window.removeEventListener('storage', handleStorageSync);
+  }, []);
 
   // Aggiorna esame selezionato per Timer e Quaderno quando cambia l'account attivo
   useEffect(() => {
@@ -458,6 +572,62 @@ export default function App() {
       partitionFriendshipsForUser(activeFriendships, activeUserIdentityId)
         .incomingPending.length,
     [activeFriendships, activeUserIdentityId]
+  );
+
+  // Stanze di studio condivise (Cloud real-time onSnapshot vs Locale multi-scheda)
+  const isCloudModeActive = activeAccount?.source === 'cloud' && Boolean(firebaseUser);
+
+  useEffect(() => {
+    if (!isCloudModeActive || !firebaseUser) {
+      setCloudStudyRooms([]);
+      return;
+    }
+    const unsubscribe = subscribeCloudStudyRooms(
+      firebaseUser.uid,
+      (rooms) => setCloudStudyRooms(rooms),
+      () => {}
+    );
+    return () => unsubscribe();
+  }, [isCloudModeActive, firebaseUser]);
+
+  const activeRooms = useMemo(() => {
+    const raw = isCloudModeActive ? cloudStudyRooms : localStudyRooms;
+    return raw.filter((r) => r.participantIds.includes(activeUserIdentityId));
+  }, [isCloudModeActive, cloudStudyRooms, localStudyRooms, activeUserIdentityId]);
+
+  const resolvedActiveRoomId = useMemo(() => {
+    if (activeRoomId && activeRooms.some((r) => r.id === activeRoomId)) {
+      return activeRoomId;
+    }
+    return (
+      activeRooms.find((r) => r.roomStatus === 'active')?.id ||
+      activeRooms[0]?.id ||
+      null
+    );
+  }, [activeRoomId, activeRooms]);
+
+  useEffect(() => {
+    if (!isCloudModeActive || !firebaseUser || !resolvedActiveRoomId) {
+      setCloudRoomMessages([]);
+      return;
+    }
+    const unsubscribe = subscribeCloudRoomMessages(
+      resolvedActiveRoomId,
+      (msgs) => setCloudRoomMessages(msgs),
+      () => {}
+    );
+    return () => unsubscribe();
+  }, [isCloudModeActive, firebaseUser, resolvedActiveRoomId]);
+
+  const activeRoomMessages = useMemo(() => {
+    if (!resolvedActiveRoomId) return [];
+    if (isCloudModeActive) return cloudRoomMessages;
+    return localRoomMessages[resolvedActiveRoomId] || [];
+  }, [isCloudModeActive, cloudRoomMessages, localRoomMessages, resolvedActiveRoomId]);
+
+  const hasLiveStudyRoom = useMemo(
+    () => activeRooms.some((r) => r.roomStatus === 'active' && r.timerStatus === 'running'),
+    [activeRooms]
   );
 
   // Aggiorna ritmo settimanale (giorni fissi di riposo/reparto/tirocinio)
@@ -1452,6 +1622,233 @@ export default function App() {
     setIsNewExamModalOpen(true);
   };
 
+  // --- Handler Aula Studio Insieme ---
+
+  const formatCurrentHHMM = () => {
+    const now = new Date();
+    return `${String(now.getHours()).padStart(2, '0')}:${String(
+      now.getMinutes()
+    ).padStart(2, '0')}`;
+  };
+
+  const handleCreateStudyRoom = async (params: {
+    title: string;
+    invitedFriends: Array<{ userId: string; name: string; degreeCourse: string }>;
+    modeLabel: string;
+    durationMinutes: number;
+  }) => {
+    if (!activeAccount || !activeUserIdentityId) return;
+    const nowTimeLabel = formatCurrentHHMM();
+    const roomId = `room-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const hostFullName = `${activeAccount.firstName} ${activeAccount.lastName}`.trim();
+
+    const newRoom = createStudyRoomObject({
+      id: roomId,
+      host: {
+        userId: activeUserIdentityId,
+        name: hostFullName,
+        degreeCourse: activeAccount.degreeCourse,
+        examTitle: exams[0]?.title || 'Sessione di studio',
+      },
+      invitedFriends: params.invitedFriends,
+      title: params.title,
+      modeLabel: params.modeLabel,
+      durationMinutes: params.durationMinutes,
+      todayDate,
+      nowTimeLabel,
+      source: isCloudModeActive ? 'cloud' : 'local',
+    });
+
+    const welcomeMsg: StudyRoomMessage = {
+      id: `msg-${Date.now()}-open`,
+      roomId,
+      senderId: activeUserIdentityId,
+      senderName: hostFullName,
+      text: `Ha aperto la sessione "${newRoom.title}" (${newRoom.timerMode}).`,
+      kind: 'checkin',
+      createdAtMs: Date.now(),
+      timeLabel: nowTimeLabel,
+    };
+
+    if (isCloudModeActive) {
+      await createCloudStudyRoom(newRoom);
+      await postCloudStudyRoomMessage(roomId, {
+        id: welcomeMsg.id,
+        senderId: welcomeMsg.senderId,
+        senderName: welcomeMsg.senderName,
+        text: welcomeMsg.text,
+        kind: welcomeMsg.kind,
+      }).catch(() => {});
+    } else {
+      setLocalStudyRooms((prev) => [newRoom, ...prev]);
+      setLocalRoomMessages((prev) => ({
+        ...prev,
+        [roomId]: [welcomeMsg],
+      }));
+    }
+
+    setActiveRoomId(roomId);
+    setPreselectedRoomFriendId(null);
+  };
+
+  const handleRoomTimerAction = async (
+    roomId: string,
+    action:
+      | { type: 'start'; nowMs: number }
+      | { type: 'pause'; nowMs: number }
+      | { type: 'reset' }
+      | { type: 'preset'; modeLabel: string; minutes: number }
+  ) => {
+    const target = activeRooms.find((r) => r.id === roomId);
+    if (!target) return;
+
+    const updated = applyRoomTimerTransition(target, action);
+    if (action.type === 'start' && updated.participants[activeUserIdentityId]) {
+      updated.participants = {
+        ...updated.participants,
+        [activeUserIdentityId]: {
+          ...updated.participants[activeUserIdentityId],
+          status: 'studying',
+          lastActiveAt: formatCurrentHHMM(),
+        },
+      };
+    }
+
+    if (isCloudModeActive) {
+      await updateCloudStudyRoom(roomId, updated);
+    } else {
+      setLocalStudyRooms((prev) =>
+        prev.map((r) => (r.id === roomId ? updated : r))
+      );
+    }
+  };
+
+  const handleUpdateMyParticipantState = async (
+    roomId: string,
+    patch: {
+      examTitle: string;
+      goalText: string;
+      status: ParticipantStudyStatus;
+      pagesDone: number;
+      exercisesDone: number;
+    }
+  ) => {
+    if (!activeAccount || !activeUserIdentityId) return;
+    const target = activeRooms.find((r) => r.id === roomId);
+    if (!target) return;
+
+    const hostFullName = `${activeAccount.firstName} ${activeAccount.lastName}`.trim();
+    const existingMe = target.participants[activeUserIdentityId];
+    const updated: StudyRoom = {
+      ...target,
+      participants: {
+        ...target.participants,
+        [activeUserIdentityId]: {
+          userId: activeUserIdentityId,
+          name: existingMe?.name || hostFullName,
+          degreeCourse: existingMe?.degreeCourse || activeAccount.degreeCourse,
+          examTitle: patch.examTitle,
+          goalText: patch.goalText,
+          status: patch.status,
+          pagesDone: Math.max(0, patch.pagesDone),
+          exercisesDone: Math.max(0, patch.exercisesDone),
+          lastActiveAt: formatCurrentHHMM(),
+        },
+      },
+    };
+
+    if (isCloudModeActive) {
+      await updateCloudStudyRoom(roomId, updated);
+    } else {
+      setLocalStudyRooms((prev) =>
+        prev.map((r) => (r.id === roomId ? updated : r))
+      );
+    }
+  };
+
+  const handleSendRoomMessage = async (
+    roomId: string,
+    text: string,
+    kind: 'chat' | 'checkin'
+  ) => {
+    if (!activeAccount || !activeUserIdentityId) return;
+    const trimmed = text.trim();
+    if (!trimmed) return;
+
+    const senderName = `${activeAccount.firstName} ${activeAccount.lastName}`.trim();
+    const msg: StudyRoomMessage = {
+      id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      roomId,
+      senderId: activeUserIdentityId,
+      senderName,
+      text: trimmed.slice(0, 400),
+      kind,
+      createdAtMs: Date.now(),
+      timeLabel: formatCurrentHHMM(),
+    };
+
+    if (isCloudModeActive) {
+      await postCloudStudyRoomMessage(roomId, {
+        id: msg.id,
+        senderId: msg.senderId,
+        senderName: msg.senderName,
+        text: msg.text,
+        kind: msg.kind,
+      });
+    } else {
+      setLocalRoomMessages((prev) => ({
+        ...prev,
+        [roomId]: appendRoomMessageIdempotent(prev[roomId] || [], msg),
+      }));
+    }
+  };
+
+  const handleEndOrDeleteRoom = async (
+    roomId: string,
+    action: 'end' | 'delete'
+  ) => {
+    const target = activeRooms.find((r) => r.id === roomId);
+    if (!target) return;
+
+    if (action === 'end') {
+      const paused =
+        target.timerStatus === 'running'
+          ? applyRoomTimerTransition(target, { type: 'pause', nowMs: Date.now() })
+          : target;
+      const ended: StudyRoom = {
+        ...paused,
+        roomStatus: 'ended',
+      };
+      if (isCloudModeActive) {
+        await updateCloudStudyRoom(roomId, ended);
+      } else {
+        setLocalStudyRooms((prev) =>
+          prev.map((r) => (r.id === roomId ? ended : r))
+        );
+      }
+      return;
+    }
+
+    if (isCloudModeActive) {
+      await deleteCloudStudyRoom(roomId);
+    } else {
+      setLocalStudyRooms((prev) => prev.filter((r) => r.id !== roomId));
+      setLocalRoomMessages((prev) => {
+        const next = { ...prev };
+        delete next[roomId];
+        return next;
+      });
+    }
+    if (activeRoomId === roomId) {
+      setActiveRoomId(null);
+    }
+  };
+
+  const handleStartStudyTogetherWithFriend = (friendId: string) => {
+    setPreselectedRoomFriendId(friendId);
+    setActiveTab('aula');
+  };
+
   const activeFullName = activeAccount
     ? `${activeAccount.firstName} ${activeAccount.lastName}`
     : 'Account';
@@ -1533,13 +1930,34 @@ export default function App() {
           >
             Registro & Grafici
           </button>
+          <button
+            type="button"
+            data-testid="topbar-aula-btn"
+            onClick={() => setActiveTab('aula')}
+            className={`inline-flex items-center gap-1.5 py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+              activeTab === 'aula'
+                ? 'border-blue-600 text-slate-900 font-semibold'
+                : 'border-transparent hover:text-slate-900'
+            }`}
+          >
+            <span>Aula Studio</span>
+            {hasLiveStudyRoom && (
+              <span
+                aria-label="Sessione di studio attiva"
+                className="w-2 h-2 rounded-full bg-emerald-500 shrink-0"
+              />
+            )}
+          </button>
         </nav>
 
         <div className="flex items-center gap-2.5 shrink-0">
           <button
             type="button"
             data-testid="topbar-account-btn"
-            onClick={() => setActiveTab('account')}
+            onClick={() => {
+              setAccountInitialSubTab('profiles');
+              setActiveTab('account');
+            }}
             aria-label={`Apri gestione account e amici (${activeFullName})`}
             className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 max-w-[210px] ${
               activeTab === 'account'
@@ -1668,6 +2086,33 @@ export default function App() {
           />
         )}
 
+        {activeTab === 'aula' && (
+          <StudyTogetherView
+            todayDate={todayDate}
+            currentUserId={activeUserIdentityId}
+            currentUserName={activeFullName}
+            currentUserDegree={activeAccount?.degreeCourse || ''}
+            accountSource={isCloudModeActive ? 'cloud' : 'local'}
+            exams={exams}
+            friendships={activeFriendships}
+            rooms={activeRooms}
+            activeRoomId={resolvedActiveRoomId}
+            activeRoomMessages={activeRoomMessages}
+            preselectedFriendId={preselectedRoomFriendId}
+            onSelectRoom={setActiveRoomId}
+            onCreateRoom={handleCreateStudyRoom}
+            onRoomTimerAction={handleRoomTimerAction}
+            onUpdateMyParticipantState={handleUpdateMyParticipantState}
+            onSendMessage={handleSendRoomMessage}
+            onEndOrDeleteRoom={handleEndOrDeleteRoom}
+            onLogStudySession={handleLogStudySession}
+            onOpenFriendsTab={() => {
+              setAccountInitialSubTab('friends');
+              setActiveTab('account');
+            }}
+          />
+        )}
+
         {activeTab === 'account' && (
           <AccountManagerView
             accounts={accounts}
@@ -1680,6 +2125,7 @@ export default function App() {
             friendActionMessage={friendActionMessage}
             friendActionError={friendActionError}
             isFriendActionLoading={isFriendActionLoading}
+            initialSubTab={accountInitialSubTab}
             onSelectAccount={handleSelectAccount}
             onCreateLocalAccount={handleCreateLocalAccount}
             onUpdateActiveAccountProfile={handleUpdateActiveAccountProfile}
@@ -1691,6 +2137,7 @@ export default function App() {
             onRespondFriendRequest={handleRespondFriendRequest}
             onRemoveFriendship={handleRemoveFriendship}
             onViewFriendStudyPlan={handleViewFriendStudyPlan}
+            onStartStudyTogetherWithFriend={handleStartStudyTogetherWithFriend}
           />
         )}
       </main>

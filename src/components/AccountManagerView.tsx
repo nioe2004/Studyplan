@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   User,
   UserPlus,
@@ -63,6 +63,8 @@ interface AccountManagerViewProps {
   ) => Promise<void>;
   onRemoveFriendship: (friendship: FriendshipRecord) => Promise<void>;
   onViewFriendStudyPlan: (friendship: FriendshipRecord) => Promise<void>;
+  initialSubTab?: 'profiles' | 'friends';
+  onStartStudyTogetherWithFriend?: (friendId: string) => void;
 }
 
 const DEGREE_SUGGESTIONS = [
@@ -102,11 +104,21 @@ export const AccountManagerView: React.FC<AccountManagerViewProps> = ({
   onRespondFriendRequest,
   onRemoveFriendship,
   onViewFriendStudyPlan,
+  initialSubTab,
+  onStartStudyTogetherWithFriend,
 }) => {
   const activeAccount =
     accounts.find((a) => a.id === activeAccountId) || accounts[0];
 
-  const [subTab, setSubTab] = useState<'profiles' | 'friends'>('profiles');
+  const [subTab, setSubTab] = useState<'profiles' | 'friends'>(
+    initialSubTab || 'profiles'
+  );
+
+  useEffect(() => {
+    if (initialSubTab) {
+      setSubTab(initialSubTab);
+    }
+  }, [initialSubTab]);
 
   // Form creazione nuovo account
   const [firstName, setFirstName] = useState<string>('');
@@ -492,7 +504,18 @@ export const AccountManagerView: React.FC<AccountManagerViewProps> = ({
                           <div className="text-xs text-slate-600">{other.degree}</div>
                         </div>
 
-                        <div className="flex items-center gap-2 shrink-0">
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {onStartStudyTogetherWithFriend && (
+                            <button
+                              type="button"
+                              data-testid={`study-together-friend-${other.id}`}
+                              onClick={() => onStartStudyTogetherWithFriend(other.id)}
+                              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                            >
+                              <Users className="w-3.5 h-3.5" />
+                              <span>Studia Insieme</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             data-testid={`view-friend-plan-${other.id}`}

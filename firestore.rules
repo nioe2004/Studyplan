@@ -223,6 +223,55 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidStudyRoom(data) {
+      return data.hostId is string
+        && isValidId(data.hostId)
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 120
+        && data.participantIds is list
+        && data.participantIds.size() >= 1
+        && data.participantIds.size() <= 10
+        && data.participantIds[0] is string
+        && data.hostId in data.participantIds
+        && data.participants is map
+        && data.timerStatus is string
+        && data.timerStatus in ['idle', 'running', 'paused', 'completed']
+        && data.timerMode is string
+        && data.timerMode.size() >= 1
+        && data.timerMode.size() <= 40
+        && data.durationMinutes is number
+        && data.durationMinutes >= 1
+        && data.durationMinutes <= 240
+        && data.timerRemainingSeconds is number
+        && data.timerRemainingSeconds >= 0
+        && data.timerRemainingSeconds <= 14400
+        && data.timerStartedAtMs is number
+        && data.timerStartedAtMs >= 0
+        && data.roomStatus is string
+        && data.roomStatus in ['active', 'ended']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStudyRoomMessage(data, roomId) {
+      return data.roomId is string
+        && data.roomId == roomId
+        && isValidId(data.roomId)
+        && data.senderId is string
+        && isValidId(data.senderId)
+        && data.senderId == request.auth.uid
+        && data.senderName is string
+        && data.senderName.size() >= 1
+        && data.senderName.size() <= 160
+        && data.text is string
+        && data.text.size() >= 1
+        && data.text.size() <= 400
+        && data.kind is string
+        && data.kind in ['chat', 'checkin']
+        && data.createdAt is timestamp;
+    }
+
     // --- Collection: /users/{userId} (PII Isolated to Owner Only) ---
     match /users/{userId} {
       allow get: if isOwner(userId) && isValidId(userId);
@@ -416,6 +465,89 @@ service cloud.firestore {
       allow delete: if isVerifiedUser()
         && isValidId(friendshipId)
         && (request.auth.uid == existing().requesterId || request.auth.uid == existing().recipientId);
+    }
+
+    // --- Collection: /studyRooms/{roomId} (Stanze Studio Insieme in tempo reale) ---
+    match /studyRooms/{roomId} {
+      allow get: if isVerifiedUser()
+        && isValidId(roomId)
+        && request.auth.uid in existing().participantIds;
+
+      allow list: if isVerifiedUser()
+        && request.auth.uid in resource.data.participantIds;
+
+      allow create: if isVerifiedUser()
+        && isValidId(roomId)
+        && incoming().keys().hasAll([
+          'hostId', 'title', 'participantIds', 'participants',
+          'timerStatus', 'timerMode', 'durationMinutes',
+          'timerRemainingSeconds', 'timerStartedAtMs', 'roomStatus',
+          'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'hostId', 'title', 'participantIds', 'participants',
+          'timerStatus', 'timerMode', 'durationMinutes',
+          'timerRemainingSeconds', 'timerStartedAtMs', 'roomStatus',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidStudyRoom(incoming())
+        && incoming().hostId == request.auth.uid
+        && incoming().roomStatus == 'active'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(roomId)
+        && request.auth.uid in existing().participantIds
+        && isValidStudyRoom(incoming())
+        && incoming().hostId == existing().hostId
+        && incoming().participantIds == existing().participantIds
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'participants', 'timerStatus', 'timerMode',
+          'durationMinutes', 'timerRemainingSeconds', 'timerStartedAtMs',
+          'roomStatus', 'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser()
+        && isValidId(roomId)
+        && existing().hostId == request.auth.uid;
+
+      // --- Subcollection: /studyRooms/{roomId}/messages/{messageId} ---
+      match /messages/{messageId} {
+        allow get: if isVerifiedUser()
+          && isValidId(roomId)
+          && isValidId(messageId)
+          && exists(/databases/$(database)/documents/studyRooms/$(roomId))
+          && request.auth.uid in get(/databases/$(database)/documents/studyRooms/$(roomId)).data.participantIds;
+
+        allow list: if isVerifiedUser()
+          && isValidId(roomId)
+          && exists(/databases/$(database)/documents/studyRooms/$(roomId))
+          && request.auth.uid in get(/databases/$(database)/documents/studyRooms/$(roomId)).data.participantIds;
+
+        allow create: if isVerifiedUser()
+          && isValidId(roomId)
+          && isValidId(messageId)
+          && exists(/databases/$(database)/documents/studyRooms/$(roomId))
+          && request.auth.uid in get(/databases/$(database)/documents/studyRooms/$(roomId)).data.participantIds
+          && incoming().keys().hasAll(['roomId', 'senderId', 'senderName', 'text', 'kind', 'createdAt'])
+          && incoming().keys().hasOnly(['roomId', 'senderId', 'senderName', 'text', 'kind', 'createdAt'])
+          && isValidStudyRoomMessage(incoming(), roomId)
+          && incoming().createdAt == request.time;
+
+        allow update: if false;
+
+        allow delete: if isVerifiedUser()
+          && isValidId(roomId)
+          && isValidId(messageId)
+          && (
+            existing().senderId == request.auth.uid ||
+            (exists(/databases/$(database)/documents/studyRooms/$(roomId))
+              && get(/databases/$(database)/documents/studyRooms/$(roomId)).data.hostId == request.auth.uid)
+          );
+      }
     }
   }
 }
