@@ -73,14 +73,43 @@ export interface SanitizedCloudExamPayload {
 }
 
 /**
+ * Rimuove ricorsivamente tutte le proprietà `undefined` da oggetti e array,
+ * perché Firestore rifiuta qualsiasi payload contenente `undefined`
+ * (es. `dailyLogs[date].note: undefined`).
+ */
+export function stripUndefinedDeep<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => item !== undefined)
+      .map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = stripUndefinedDeep(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
+}
+
+/**
  * Normalizza e garantisce che ogni campo di Exam rispetti al 100%
- * i vincoli e i limiti volumetrici dichiarati in firestore.rules.
+ * i vincoli e i limiti volumetrici dichiarati in firestore.rules,
+ * eliminando qualsiasi valore `undefined` rifiutato da Firestore.
  */
 export function sanitizeExamForCloud(
   exam: Exam,
   fallbackDate: string
 ): SanitizedCloudExamPayload {
-  return {
+  const rawDailyLogs =
+    exam.dailyLogs && typeof exam.dailyLogs === 'object' && !Array.isArray(exam.dailyLogs)
+      ? exam.dailyLogs
+      : {};
+
+  return stripUndefinedDeep({
     title: clampCloudString(exam.title, 160) || 'Esame',
     professor: clampCloudString(exam.professor, 120),
     cfu: Math.min(30, Math.max(1, Math.round(Number(exam.cfu) || 6))),
@@ -107,12 +136,9 @@ export function sanitizeExamForCloud(
     theoremProofs: Array.isArray(exam.theoremProofs) ? exam.theoremProofs.slice(0, 100) : [],
     isBlockingPrerequisite: Boolean(exam.isBlockingPrerequisite),
     unlocksExams: clampCloudString(exam.unlocksExams, 200),
-    dailyLogs:
-      exam.dailyLogs && typeof exam.dailyLogs === 'object' && !Array.isArray(exam.dailyLogs)
-        ? exam.dailyLogs
-        : {},
+    dailyLogs: rawDailyLogs,
     notes: Array.isArray(exam.notes) ? exam.notes.slice(0, 200) : [],
-  };
+  });
 }
 
 export interface SanitizedCloudSessionPayload {
@@ -162,7 +188,7 @@ export function sanitizeSessionForCloud(
     payload.mockScore = Math.min(31, Math.max(0, Math.round(session.mockScore)));
   }
 
-  return payload;
+  return stripUndefinedDeep(payload);
 }
 
 /**

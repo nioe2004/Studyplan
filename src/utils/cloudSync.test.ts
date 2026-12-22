@@ -107,3 +107,35 @@ test('formatFirebaseAuthErrorItalian maps popup and network errors cleanly', () 
     /example\.run\.app.*Domini autorizzati/i
   );
 });
+
+test('sanitizeExamForCloud strips all nested undefined fields (e.g. dailyLogs[date].note) so Firestore never rejects updates', () => {
+  const baseExams = createInitialExams('2026-12-22');
+  const dirtyExam = {
+    ...baseExams[0],
+    dailyLogs: {
+      ...baseExams[0].dailyLogs,
+      '2026-12-22': {
+        date: '2026-12-22',
+        pagesCompleted: 20,
+        exercisesCompleted: 0,
+        pastPapersCompleted: 0,
+        skipped: false,
+        confirmed: true,
+        studyMinutes: 45,
+        note: undefined,
+      },
+    },
+    notes: [
+      {
+        ...baseExams[0].notes[0],
+        nextReviewDate: undefined,
+        lastReviewedDate: undefined,
+      },
+    ],
+  };
+
+  const clean = sanitizeExamForCloud(dirtyExam, '2026-12-22');
+  assert.equal('note' in clean.dailyLogs['2026-12-22'], false);
+  assert.equal('nextReviewDate' in clean.notes[0], false);
+  assert.equal('lastReviewedDate' in clean.notes[0], false);
+});

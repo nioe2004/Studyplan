@@ -42,6 +42,7 @@ import {
   sanitizeExamForCloud,
   sanitizeSessionForCloud,
   sanitizeWeeklyCapacityForCloud,
+  stripUndefinedDeep,
 } from './utils/cloudSync';
 
 const app = initializeApp(firebaseConfig);
@@ -559,23 +560,32 @@ export async function saveCloudProfile(
     }
 
     // Aggiorna anche il profilo pubblico privo di PII (/publicProfiles/{uid}) e l'indice Codice Amico
-    await setDoc(doc(db, 'publicProfiles', uid), {
-      ownerId: uid,
-      firstName,
-      lastName,
-      degreeCourse,
-      friendCode,
-      weeklyCapacity,
-      updatedAt: serverTimestamp(),
-    });
+    // senza bloccare mai il salvataggio principale del profilo/esami in caso di collisione indice.
+    try {
+      await setDoc(doc(db, 'publicProfiles', uid), {
+        ownerId: uid,
+        firstName,
+        lastName,
+        degreeCourse,
+        friendCode,
+        weeklyCapacity,
+        updatedAt: serverTimestamp(),
+      });
+    } catch {
+      // Non bloccare il salvataggio profilo principale
+    }
 
-    await setDoc(doc(db, 'friendCodes', friendCode), {
-      ownerId: uid,
-      firstName,
-      lastName,
-      degreeCourse,
-      updatedAt: serverTimestamp(),
-    });
+    try {
+      await setDoc(doc(db, 'friendCodes', friendCode), {
+        ownerId: uid,
+        firstName,
+        lastName,
+        degreeCourse,
+        updatedAt: serverTimestamp(),
+      });
+    } catch {
+      // Non bloccare il salvataggio profilo principale
+    }
 
     return friendCode;
   } catch (error) {
@@ -1078,7 +1088,7 @@ export async function createCloudStudyRoom(room: StudyRoom): Promise<void> {
       hostId: sanitizeId(room.hostId),
       title: clampString(room.title, 120) || 'Sessione di Studio',
       participantIds: room.participantIds.map(sanitizeId).slice(0, 10),
-      participants: room.participants,
+      participants: stripUndefinedDeep(room.participants || {}),
       timerStatus: room.timerStatus,
       timerMode: clampString(room.timerMode, 40) || 'Pomodoro 25m',
       durationMinutes: Math.min(240, Math.max(1, Math.round(room.durationMinutes || 25))),
@@ -1105,7 +1115,7 @@ export async function updateCloudStudyRoom(
   try {
     await updateDoc(doc(db, 'studyRooms', safeRoomId), {
       title: clampString(room.title, 120) || 'Sessione di Studio',
-      participants: room.participants,
+      participants: stripUndefinedDeep(room.participants || {}),
       timerStatus: room.timerStatus,
       timerMode: clampString(room.timerMode, 40) || 'Pomodoro 25m',
       durationMinutes: Math.min(240, Math.max(1, Math.round(room.durationMinutes || 25))),

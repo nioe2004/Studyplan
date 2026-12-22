@@ -706,7 +706,7 @@ export default function App() {
 
   // Debounced cloud sync per modifiche agli esami (con tracciamento pending + gestione errori)
   const scheduleCloudExamSync = (exam: Exam) => {
-    if (!firebaseUser || activeAccount?.source !== 'cloud') return;
+    if (!firebaseUser || activeAccountRef.current?.source !== 'cloud') return;
     const uid = firebaseUser.uid;
     pendingCloudExamsRef.current[exam.id] = exam;
     const prevTimer = debounceExamTimersRef.current[exam.id];
@@ -967,7 +967,7 @@ export default function App() {
               skipped: false,
               confirmed,
               studyMinutes: existingLog?.studyMinutes ?? 0,
-              note: existingLog?.note,
+              ...(existingLog?.note ? { note: existingLog.note } : {}),
             },
           },
         };
@@ -1008,7 +1008,7 @@ export default function App() {
               skipped: false,
               confirmed: true,
               studyMinutes: existingLog?.studyMinutes ?? 0,
-              note: existingLog?.note,
+              ...(existingLog?.note ? { note: existingLog.note } : {}),
             },
           },
         };
@@ -1106,7 +1106,7 @@ export default function App() {
               skipped: false,
               confirmed: true,
               studyMinutes: existingLog?.studyMinutes ?? 0,
-              note: existingLog?.note,
+              ...(existingLog?.note ? { note: existingLog.note } : {}),
             },
           },
         };
@@ -1134,7 +1134,7 @@ export default function App() {
               skipped: nextSkipped,
               confirmed: true,
               studyMinutes: existing?.studyMinutes ?? 0,
-              note: existing?.note,
+              ...(existing?.note ? { note: existing.note } : {}),
             },
           },
         };
@@ -1161,7 +1161,7 @@ export default function App() {
               skipped: skip,
               confirmed: true,
               studyMinutes: existing?.studyMinutes ?? 0,
-              note: existing?.note,
+              ...(existing?.note ? { note: existing.note } : {}),
             },
           },
         };
@@ -1277,7 +1277,7 @@ export default function App() {
               skipped: false,
               confirmed: true,
               studyMinutes: currentMinutes + Math.max(0, minutes),
-              note: existing?.note,
+              ...(existing?.note ? { note: existing.note } : {}),
             },
           },
         };
@@ -1327,7 +1327,7 @@ export default function App() {
               skipped: false,
               confirmed: true,
               studyMinutes: currentMinutes + Math.max(0, newSession.durationMinutes),
-              note: existing?.note,
+              ...(existing?.note ? { note: existing.note } : {}),
             },
           },
         };
@@ -1782,9 +1782,14 @@ export default function App() {
       )
         .then(() => {
           cloudProfileExistsRef.current = true;
+          setCloudSyncError(null);
           setCloudStatusMessage('Profilo aggiornato nel Cloud Firebase.');
         })
-        .catch(() => {});
+        .catch(() => {
+          setCloudSyncError(
+            'Errore durante il salvataggio delle modifiche al profilo nel Cloud. Premi "Riprova salvataggio".'
+          );
+        });
     }
   };
 
@@ -1829,6 +1834,12 @@ export default function App() {
     setCloudSyncError(null);
     try {
       await flushPendingCloudExamSyncs();
+      const existingCloudAcc = accounts.find((a) => a.id === `cloud-${firebaseUser.uid}`);
+      const stableFriendCode =
+        existingCloudAcc?.friendCode ||
+        (sourceAccount.source === 'cloud' ? sourceAccount.friendCode : undefined) ||
+        generateFriendCode(sourceAccount.firstName, firebaseUser.uid);
+
       await saveCloudProfile(
         firebaseUser.uid,
         {
@@ -1836,7 +1847,7 @@ export default function App() {
           lastName: sourceAccount.lastName,
           degreeCourse: sourceAccount.degreeCourse,
           email: firebaseUser.email || '',
-          friendCode: sourceAccount.friendCode,
+          friendCode: stableFriendCode,
           weeklyCapacity: sourceAccount.weeklyCapacity,
         },
         cloudProfileExistsRef.current
@@ -1855,12 +1866,14 @@ export default function App() {
         await saveCloudExam(firebaseUser.uid, ex, false);
         knownCloudExamIdsRef.current.add(safeId);
         knownCloudExamIdsRef.current.add(ex.id);
+        delete pendingCloudExamsRef.current[ex.id];
       }
       for (const ex of plan.examsToUpdate) {
         const safeId = sanitizeFirestoreDocId(ex.id);
         await saveCloudExam(firebaseUser.uid, ex, true);
         knownCloudExamIdsRef.current.add(safeId);
         knownCloudExamIdsRef.current.add(ex.id);
+        delete pendingCloudExamsRef.current[ex.id];
       }
       for (const s of plan.sessionsToCreate) {
         const safeId = sanitizeFirestoreDocId(s.id);
@@ -2300,6 +2313,34 @@ export default function App() {
 
       {/* Contenuto Principale */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6">
+        {cloudSyncError && activeTab !== 'account' && (
+          <div
+            role="alert"
+            data-testid="global-cloud-sync-error"
+            className="mb-4 p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-900 flex flex-wrap items-center justify-between gap-3"
+          >
+            <span>{cloudSyncError}</span>
+            <div className="flex items-center gap-2 shrink-0">
+              {firebaseUser && (
+                <button
+                  type="button"
+                  disabled={isCloudSyncing}
+                  onClick={handlePushCurrentToCloud}
+                  className="px-3 py-1.5 text-xs font-semibold bg-white border border-rose-300 text-rose-800 rounded-lg hover:bg-rose-100 disabled:opacity-50 whitespace-nowrap"
+                >
+                  {isCloudSyncing ? 'Salvataggio...' : 'Riprova salvataggio'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setCloudSyncError(null)}
+                className="px-2 py-1.5 text-xs font-medium text-rose-700 hover:text-rose-950"
+              >
+                Chiudi
+              </button>
+            </div>
+          </div>
+        )}
         {activeTab === 'oggi' && (
           <DailyOverviewView
             todayDate={todayDate}
