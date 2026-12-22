@@ -36,6 +36,7 @@ interface AccountManagerViewProps {
   cloudUserEmail: string | null;
   isCloudSyncing: boolean;
   cloudStatusMessage: string | null;
+  cloudSyncError?: string | null;
   friendships: FriendshipRecord[];
   friendActionMessage: string | null;
   friendActionError: string | null;
@@ -56,6 +57,7 @@ interface AccountManagerViewProps {
   onSignInGoogle: () => void;
   onSignOutGoogle: () => void;
   onPushCurrentToCloud: () => void;
+  onImportLocalAccountToCloud?: (localAccountId: string) => Promise<void>;
   onSendFriendRequestByCode: (friendCode: string) => Promise<void>;
   onRespondFriendRequest: (
     friendship: FriendshipRecord,
@@ -89,6 +91,7 @@ export const AccountManagerView: React.FC<AccountManagerViewProps> = ({
   cloudUserEmail,
   isCloudSyncing,
   cloudStatusMessage,
+  cloudSyncError,
   friendships,
   friendActionMessage,
   friendActionError,
@@ -100,6 +103,7 @@ export const AccountManagerView: React.FC<AccountManagerViewProps> = ({
   onSignInGoogle,
   onSignOutGoogle,
   onPushCurrentToCloud,
+  onImportLocalAccountToCloud,
   onSendFriendRequestByCode,
   onRespondFriendRequest,
   onRemoveFriendship,
@@ -262,6 +266,33 @@ export const AccountManagerView: React.FC<AccountManagerViewProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {activeAccount.source === 'local' && !cloudUserEmail && (
+                <button
+                  type="button"
+                  disabled={isCloudSyncing}
+                  onClick={onSignInGoogle}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Cloud className="w-3.5 h-3.5" />
+                  <span>Attiva Sync Multi-Dispositivo</span>
+                </button>
+              )}
+
+              {activeAccount.source === 'local' &&
+                cloudUserEmail &&
+                onImportLocalAccountToCloud && (
+                  <button
+                    type="button"
+                    data-testid="import-active-local-to-cloud-btn"
+                    disabled={isCloudSyncing}
+                    onClick={() => void onImportLocalAccountToCloud(activeAccount.id)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Cloud className="w-3.5 h-3.5" />
+                    <span>Importa nel Cloud</span>
+                  </button>
+                )}
+
               <button
                 type="button"
                 onClick={handleStartEditProfile}
@@ -281,6 +312,20 @@ export const AccountManagerView: React.FC<AccountManagerViewProps> = ({
               </button>
             </div>
           </div>
+
+          {activeAccount.source === 'local' && (
+            <div
+              data-testid="local-only-notice"
+              className="p-3 rounded-lg bg-amber-50/70 border border-amber-200 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2"
+            >
+              <span>
+                <strong>Attenzione: profilo salvato solo su questo dispositivo.</strong>{' '}
+                {cloudUserEmail
+                  ? 'Per ritrovare questi esami su telefono, tablet o altri PC, importa questo profilo nel tuo Account Cloud oppure seleziona il tuo Account Cloud qui sotto.'
+                  : 'Per accedere agli stessi esami e progressi da più dispositivi, accedi con il tuo account Google: i tuoi esami attuali verranno copiati automaticamente nel Cloud al primo accesso.'}
+              </span>
+            </div>
+          )}
 
           {isEditingProfile && (
             <form
@@ -357,12 +402,12 @@ export const AccountManagerView: React.FC<AccountManagerViewProps> = ({
 
           {/* Selettore Sotto-sezione: Profili & Cloud vs Amici & Piani Condivisi */}
           <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
-            <div className="inline-flex items-center gap-1 bg-slate-100 p-1 rounded-lg">
+            <div className="flex flex-wrap sm:inline-flex items-center gap-1 bg-slate-100 p-1 rounded-lg max-w-full">
               <button
                 type="button"
                 data-testid="account-tab-profiles"
                 onClick={() => setSubTab('profiles')}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
                   subTab === 'profiles'
                     ? 'bg-white text-slate-900 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -375,7 +420,7 @@ export const AccountManagerView: React.FC<AccountManagerViewProps> = ({
                 type="button"
                 data-testid="account-tab-friends"
                 onClick={() => setSubTab('friends')}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
                   subTab === 'friends'
                     ? 'bg-white text-blue-700 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -730,20 +775,124 @@ export const AccountManagerView: React.FC<AccountManagerViewProps> = ({
           </div>
         </div>
       ) : (
-        /* Griglia 2 Colonne: Lista Account Salvati (clicca per aprire) + Form Crea Nuovo Account */
+        /* Griglia 2 Colonne: Cloud Multi-Dispositivo + Lista Account | Form Profilo Locale */
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* Sinistra (7 col): I Miei Account Salvati + Sincronizzazione Cloud Firebase */}
+          {/* Sinistra (7 col): Accesso Multi-Dispositivo Cloud (in cima!) + Elenco Account */}
           <div className="lg:col-span-7 space-y-6">
+            {/* Accesso & Sincronizzazione Multi-Dispositivo (Cloud Firebase) */}
+            <section
+              aria-label="Accesso e sincronizzazione multi-dispositivo con Account Google"
+              data-testid="cloud-multidevice-card"
+              className={`rounded-xl p-5 space-y-3 border ${
+                cloudUserEmail
+                  ? 'bg-emerald-50/40 border-emerald-200'
+                  : 'bg-blue-50/50 border-blue-200'
+              }`}
+            >
+              <div className="flex items-start justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="text-[11px] font-semibold uppercase tracking-wide text-blue-700">
+                    {cloudUserEmail
+                      ? 'Sincronizzazione Multi-Dispositivo Attiva'
+                      : 'Consigliato per PC, Smartphone e Tablet'}
+                  </div>
+                  <h3 className="text-base font-bold text-slate-900 flex items-center gap-1.5">
+                    <Cloud className="w-4 h-4 text-blue-600 shrink-0" />
+                    <span>Accesso Multi-Dispositivo con Account Google (Cloud)</span>
+                  </h3>
+                  <p className="text-xs text-slate-700 leading-relaxed">
+                    {cloudUserEmail
+                      ? 'Ogni modifica su esami, pagine studiate, calendario, quaderno, registro e amicizie viene salvata nel Cloud in tempo reale: accedi con lo stesso account Google su qualsiasi altro dispositivo per ritrovare subito tutto.'
+                      : 'Accedi con il tuo account Google per salvare automaticamente profilo, esami, ripetizioni, note e registro nel Cloud. Al primo accesso i dati del profilo che stai usando vengono importati automaticamente; poi ti basterà accedere con lo stesso Google su telefono, tablet o un altro PC.'}
+                  </p>
+                </div>
+              </div>
+
+              {cloudUserEmail ? (
+                <div className="pt-3 flex flex-wrap items-center justify-between gap-3 border-t border-emerald-200/70">
+                  <div className="text-xs text-slate-800">
+                    Collegato come <strong className="font-mono">{cloudUserEmail}</strong>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="cloud-force-sync-btn"
+                      disabled={isCloudSyncing}
+                      onClick={onPushCurrentToCloud}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-800 bg-white hover:bg-blue-50 border border-blue-200 rounded-lg transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+                    >
+                      <Cloud className="w-3.5 h-3.5" />
+                      <span>
+                        {isCloudSyncing ? 'Sincronizzazione...' : 'Sincronizza Ora nel Cloud'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onSignOutGoogle}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      <span>Disconnetti</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="pt-1 flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    data-testid="account-google-signin-btn"
+                    disabled={isCloudSyncing}
+                    onClick={onSignInGoogle}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors disabled:opacity-50 max-w-full sm:whitespace-nowrap text-left"
+                  >
+                    <Cloud className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      {isCloudSyncing
+                        ? 'Accesso in corso...'
+                        : 'Accedi con Google (Sync Multi-Dispositivo)'}
+                    </span>
+                  </button>
+                  <span className="text-[11px] text-slate-600">
+                    Richiede 1 clic · Nessuna password aggiuntiva da ricordare
+                  </span>
+                </div>
+              )}
+
+              {cloudStatusMessage && (
+                <p role="status" className="text-xs text-emerald-800 font-medium pt-1">
+                  {cloudStatusMessage}
+                </p>
+              )}
+
+              {cloudSyncError && (
+                <div
+                  role="alert"
+                  className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-800 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <span>{cloudSyncError}</span>
+                  {cloudUserEmail && (
+                    <button
+                      type="button"
+                      onClick={onPushCurrentToCloud}
+                      className="px-2.5 py-1 text-[11px] font-semibold bg-white border border-rose-300 text-rose-800 rounded-md hover:bg-rose-100 whitespace-nowrap shrink-0"
+                    >
+                      Riprova salvataggio
+                    </button>
+                  )}
+                </div>
+              )}
+            </section>
+
             <section
               aria-label="Elenco account salvati"
               className="bg-white border border-slate-200 rounded-xl p-5 space-y-4"
             >
               <div className="pb-3 border-b border-slate-100">
                 <h3 className="text-base font-bold text-slate-900">
-                  I Miei Account Salvati
+                  Account & Profili Disponibili
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Clicca sul tuo account per aprire subito tutti i dati salvati degli esami, il calendario, le note del professore e il registro delle sessioni.
+                  L’Account Cloud è sincronizzato su tutti i tuoi dispositivi; i profili locali restano salvati solo su questo browser.
                 </p>
               </div>
 
@@ -768,14 +917,24 @@ export const AccountManagerView: React.FC<AccountManagerViewProps> = ({
                       <button
                         type="button"
                         onClick={() => onSelectAccount(acc.id, true)}
-                        className="flex-1 min-w-[220px] text-left focus:outline-none"
+                        className="flex-1 min-w-0 sm:min-w-[220px] text-left focus:outline-none"
                       >
                         <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                          <User className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                          <span>
+                          {acc.source === 'cloud' ? (
+                            <Cloud className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                          ) : (
+                            <User className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                          )}
+                          <span
+                            className={
+                              acc.source === 'cloud'
+                                ? 'font-semibold text-emerald-700'
+                                : 'text-slate-600'
+                            }
+                          >
                             {acc.source === 'cloud'
-                              ? 'Account Cloud Firebase'
-                              : 'Account Locale'}
+                              ? 'Account Cloud (Multi-Dispositivo)'
+                              : 'Solo su questo dispositivo'}
                           </span>
                           <span aria-hidden="true">·</span>
                           <span className="font-mono tabular-nums">
@@ -802,7 +961,22 @@ export const AccountManagerView: React.FC<AccountManagerViewProps> = ({
                         </div>
                       </button>
 
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {acc.source === 'local' &&
+                          cloudUserEmail &&
+                          onImportLocalAccountToCloud && (
+                            <button
+                              type="button"
+                              data-testid={`import-local-to-cloud-${acc.id}`}
+                              disabled={isCloudSyncing}
+                              onClick={() => void onImportLocalAccountToCloud(acc.id)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                            >
+                              <Cloud className="w-3 h-3" />
+                              <span>Copia nel Cloud</span>
+                            </button>
+                          )}
+
                         {isActive ? (
                           <span className="inline-flex items-center gap-1 text-xs font-semibold text-blue-700">
                             <CheckCircle2 className="w-4 h-4" />
@@ -836,76 +1010,9 @@ export const AccountManagerView: React.FC<AccountManagerViewProps> = ({
                 })}
               </div>
             </section>
-
-            {/* Sincronizzazione Cloud Firebase */}
-            <section
-              aria-label="Sincronizzazione Cloud con Account Google"
-              className="bg-white border border-slate-200 rounded-xl p-5 space-y-3"
-            >
-              <div className="flex items-start justify-between gap-4">
-                <div>
-                  <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
-                    <Cloud className="w-4 h-4 text-blue-600 shrink-0" />
-                    <span>Sincronizzazione Cloud Multi-Dispositivo & Amici (Firebase)</span>
-                  </h3>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Collega il tuo account Google per salvare nel cloud profilo, esami, capitoli e condividere in sicurezza il piano di studio con gli amici accettati.
-                  </p>
-                </div>
-              </div>
-
-              {cloudUserEmail ? (
-                <div className="pt-2 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100">
-                  <div className="text-xs text-slate-700">
-                    Collegato come <strong className="font-mono">{cloudUserEmail}</strong>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={isCloudSyncing}
-                      onClick={onPushCurrentToCloud}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
-                    >
-                      <Cloud className="w-3.5 h-3.5" />
-                      <span>
-                        {isCloudSyncing ? 'Sincronizzazione...' : 'Salva Dati nel Cloud'}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onSignOutGoogle}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <LogOut className="w-3.5 h-3.5" />
-                      <span>Disconnetti</span>
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="pt-1">
-                  <button
-                    type="button"
-                    disabled={isCloudSyncing}
-                    onClick={onSignInGoogle}
-                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
-                  >
-                    <Cloud className="w-3.5 h-3.5" />
-                    <span>
-                      {isCloudSyncing ? 'Accesso in corso...' : 'Accedi con Google (Cloud)'}
-                    </span>
-                  </button>
-                </div>
-              )}
-
-              {cloudStatusMessage && (
-                <p role="status" className="text-xs text-emerald-700 font-medium pt-1">
-                  {cloudStatusMessage}
-                </p>
-              )}
-            </section>
           </div>
 
-          {/* Destra (5 col): Form Crea Nuovo Account */}
+          {/* Destra (5 col): Form Crea Profilo Locale */}
           <form
             onSubmit={handleCreateSubmit}
             className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-5 space-y-4"
@@ -913,10 +1020,10 @@ export const AccountManagerView: React.FC<AccountManagerViewProps> = ({
             <div className="pb-3 border-b border-slate-100">
               <h3 className="text-base font-bold text-slate-900 flex items-center gap-1.5">
                 <UserPlus className="w-4 h-4 text-blue-600 shrink-0" />
-                <span>Crea Nuovo Account Studente</span>
+                <span>Crea Nuovo Profilo Locale</span>
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                Ogni account ha il proprio Codice Amico e conserva separatamente esami, calendario, note e registro del tempo.
+                Conservato solo su questo browser (ideale offline o per prove). Per ritrovare i tuoi esami su altri dispositivi accedi con Google nel riquadro a sinistra.
               </p>
             </div>
 

@@ -1,6 +1,6 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, User as FirebaseUser } from 'firebase/auth';
-import { User } from 'lucide-react';
+import { User, Cloud } from 'lucide-react';
 import {
   Exam,
   ExamChapter,
@@ -46,9 +46,18 @@ import {
   createStudyRoomObject,
 } from './utils/studyRooms';
 import {
+  computeLocalToCloudMigrationPlan,
+  formatFirebaseAuthErrorItalian,
+  sanitizeFirestoreDocId,
+} from './utils/cloudSync';
+import {
   auth,
   googleProvider,
   loadCloudAccountData,
+  subscribeCloudUserProfile,
+  subscribeCloudExams,
+  subscribeCloudSessions,
+  subscribeCloudFriendships,
   saveCloudProfile,
   saveCloudExam,
   deleteCloudExam,
@@ -294,13 +303,18 @@ export default function App() {
     errorMessage: null,
   });
 
-  // Stato Firebase Auth & Cloud Sync
+  // Stato Firebase Auth & Cloud Sync Multi-Dispositivo
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [isCloudSyncing, setIsCloudSyncing] = useState<boolean>(false);
   const [cloudStatusMessage, setCloudStatusMessage] = useState<string | null>(null);
+  const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
   const knownCloudExamIdsRef = useRef<Set<string>>(new Set());
+  const knownCloudSessionIdsRef = useRef<Set<string>>(new Set());
   const cloudProfileExistsRef = useRef<boolean>(false);
   const debounceExamTimersRef = useRef<Record<string, number>>({});
+  const pendingCloudExamsRef = useRef<Record<string, Exam>>({});
+  const activeAccountRef = useRef<StudentAccount | undefined>(activeAccount);
+  activeAccountRef.current = activeAccount;
 
   // Persistenza locale account e amicizie locali
   useEffect(() => {
@@ -397,9 +411,14 @@ export default function App() {
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       setFirebaseUser(user);
+      setCloudSyncError(null);
       if (!user) {
+        Object.values(debounceExamTimersRef.current).forEach((id) => window.clearTimeout(id));
+        debounceExamTimersRef.current = {};
+        pendingCloudExamsRef.current = {};
         cloudProfileExistsRef.current = false;
         knownCloudExamIdsRef.current.clear();
+        knownCloudSessionIdsRef.current.clear();
         setCloudFriendships([]);
         setAccounts((prev) => prev.filter((a) => a.source !== 'cloud'));
         return;
@@ -416,6 +435,7 @@ export default function App() {
         if (cloudData.profile) {
           cloudProfileExistsRef.current = true;
           knownCloudExamIdsRef.current = new Set(cloudData.exams.map((e) => e.id));
+          knownCloudSessionIdsRef.current = new Set(cloudData.sessions.map((s) => s.id));
           const code =
             cloudData.profile.friendCode ||
             generateFriendCode(cloudData.profile.firstName || fallbackFirst, user.uid);
@@ -453,21 +473,59 @@ export default function App() {
           ]);
           setActiveAccountId(cloudAccId);
           setCloudStatusMessage(
-            `Account Cloud sincronizzato (${cloudData.exams.length} esami e ${cloudData.sessions.length} sessioni caricate).`
+            `Account Cloud sincronizzato in tempo reale su tutti i dispositivi (${cloudData.exams.length} esami e ${cloudData.sessions.length} sessioni).`
           );
         } else {
-          const code = generateFriendCode(fallbackFirst, user.uid);
+          // Primo accesso Cloud: importa automaticamente profilo, esami e sessioni locali attivi!
+          const seedLocal =
+            activeAccountRef.current?.source === 'local'
+              ? activeAccountRef.current
+              : null;
+          const seedFirst = seedLocal?.firstName?.trim() || fallbackFirst;
+          const seedLast = seedLocal?.lastName?.trim() || fallbackLast;
+          const seedDegree = seedLocal?.degreeCourse?.trim() || 'Medicina e Chirurgia';
+          const seedCapacity = seedLocal?.weeklyCapacity || { ...DEFAULT_WEEKLY_CAPACITY };
+          const code = generateFriendCode(seedFirst, user.uid);
+
           const newProfile = {
-            firstName: fallbackFirst,
-            lastName: fallbackLast,
-            degreeCourse: 'Medicina e Chirurgia',
+            firstName: seedFirst,
+            lastName: seedLast,
+            degreeCourse: seedDegree,
             email: user.email || '',
             friendCode: code,
-            weeklyCapacity: { ...DEFAULT_WEEKLY_CAPACITY },
+            weeklyCapacity: seedCapacity,
           };
           await saveCloudProfile(user.uid, newProfile, false);
           cloudProfileExistsRef.current = true;
           knownCloudExamIdsRef.current = new Set();
+          knownCloudSessionIdsRef.current = new Set();
+
+          const migratedExams: Exam[] = [];
+          const migratedSessions: StudySessionRecord[] = [];
+          if (seedLocal) {
+            for (const ex of seedLocal.exams) {
+              try {
+                const safeId = sanitizeFirestoreDocId(ex.id);
+                await saveCloudExam(user.uid, ex, false);
+                knownCloudExamIdsRef.current.add(safeId);
+                knownCloudExamIdsRef.current.add(ex.id);
+                migratedExams.push({ ...ex, id: safeId });
+              } catch {
+                // Continua la migrazione degli altri esami
+              }
+            }
+            for (const s of seedLocal.sessions.slice(0, 100)) {
+              try {
+                const safeId = sanitizeFirestoreDocId(s.id);
+                await saveCloudSession(user.uid, s, false);
+                knownCloudSessionIdsRef.current.add(safeId);
+                knownCloudSessionIdsRef.current.add(s.id);
+                migratedSessions.push({ ...s, id: safeId });
+              } catch {
+                // Continua la migrazione delle altre sessioni
+              }
+            }
+          }
 
           const cloudAccount: StudentAccount = normalizeAccount({
             id: cloudAccId,
@@ -479,8 +537,8 @@ export default function App() {
             email: newProfile.email,
             friendCode: code,
             weeklyCapacity: newProfile.weeklyCapacity,
-            exams: [],
-            sessions: [],
+            exams: migratedExams,
+            sessions: migratedSessions,
           });
 
           setAccounts((prev) => [
@@ -489,15 +547,17 @@ export default function App() {
           ]);
           setActiveAccountId(cloudAccId);
           setCloudStatusMessage(
-            'Account Cloud creato su Firebase. Puoi condividere il tuo Codice Amico o aggiungere subito i tuoi esami.'
+            migratedExams.length > 0
+              ? `Account Cloud attivato su tutti i tuoi dispositivi! Importati automaticamente ${migratedExams.length} esami e ${migratedSessions.length} sessioni dal profilo locale.`
+              : 'Account Cloud attivato! Tutto ciò che salvi qui sarà disponibile automaticamente su tutti i tuoi dispositivi.'
           );
         }
 
         const loadedFriends = await loadCloudFriendships(user.uid).catch(() => []);
         setCloudFriendships(loadedFriends);
       } catch {
-        setCloudStatusMessage(
-          'Impossibile completare la sincronizzazione cloud in questo momento. I dati locali restano attivi.'
+        setCloudSyncError(
+          'Impossibile completare la sincronizzazione iniziale con il Cloud. Riprova tra qualche secondo.'
         );
       } finally {
         setIsCloudSyncing(false);
@@ -506,6 +566,82 @@ export default function App() {
 
     return () => unsubscribe();
   }, [todayDate]);
+
+  // Sincronizzazione real-time cross-device (onSnapshot) su profilo, esami, sessioni e amicizie
+  useEffect(() => {
+    if (!firebaseUser) return;
+    const uid = firebaseUser.uid;
+    const cloudAccId = `cloud-${uid}`;
+
+    const unsubProfile = subscribeCloudUserProfile(
+      uid,
+      (profile) => {
+        if (!profile) return;
+        cloudProfileExistsRef.current = true;
+        setAccounts((prev) =>
+          prev.map((acc) => {
+            if (acc.id !== cloudAccId) return acc;
+            return normalizeAccount({
+              ...acc,
+              firstName: profile.firstName || acc.firstName,
+              lastName: profile.lastName || acc.lastName,
+              degreeCourse: profile.degreeCourse || acc.degreeCourse,
+              email: profile.email || acc.email,
+              friendCode: profile.friendCode || acc.friendCode,
+              weeklyCapacity: profile.weeklyCapacity || acc.weeklyCapacity,
+            });
+          })
+        );
+      },
+      () => {}
+    );
+
+    const unsubExams = subscribeCloudExams(
+      uid,
+      (remoteExams) => {
+        knownCloudExamIdsRef.current = new Set(remoteExams.map((e) => e.id));
+        const pendingMap = pendingCloudExamsRef.current;
+        const mergedExams = remoteExams.map((remote) => pendingMap[remote.id] || remote);
+        // Mantieni eventuali nuovi esami ancora in attesa di conferma scrittura
+        Object.values(pendingMap).forEach((pendingExam) => {
+          const safeId = sanitizeFirestoreDocId(pendingExam.id);
+          if (!mergedExams.some((e) => e.id === pendingExam.id || e.id === safeId)) {
+            mergedExams.push(pendingExam);
+          }
+        });
+        setAccounts((prev) =>
+          prev.map((acc) => (acc.id === cloudAccId ? { ...acc, exams: mergedExams } : acc))
+        );
+      },
+      () => {}
+    );
+
+    const unsubSessions = subscribeCloudSessions(
+      uid,
+      (remoteSessions) => {
+        knownCloudSessionIdsRef.current = new Set(remoteSessions.map((s) => s.id));
+        setAccounts((prev) =>
+          prev.map((acc) =>
+            acc.id === cloudAccId ? { ...acc, sessions: remoteSessions } : acc
+          )
+        );
+      },
+      () => {}
+    );
+
+    const unsubFriendships = subscribeCloudFriendships(
+      uid,
+      (remoteFriendships) => setCloudFriendships(remoteFriendships),
+      () => {}
+    );
+
+    return () => {
+      unsubProfile();
+      unsubExams();
+      unsubSessions();
+      unsubFriendships();
+    };
+  }, [firebaseUser]);
 
   // Helper per aggiornare l'account attualmente attivo
   const updateActiveAccount = (updater: (acc: StudentAccount) => StudentAccount) => {
@@ -516,20 +652,86 @@ export default function App() {
     );
   };
 
-  // Debounced cloud sync per modifiche agli esami
+  // Flush immediato di eventuali salvataggi esami in coda (su chiusura scheda / cambio app mobile)
+  const flushPendingCloudExamSyncs = useCallback(async () => {
+    if (!firebaseUser) return;
+    const uid = firebaseUser.uid;
+    const pendingEntries = Object.entries(pendingCloudExamsRef.current);
+    if (pendingEntries.length === 0) return;
+
+    await Promise.all(
+      pendingEntries.map(async ([examId, exam]) => {
+        const timerId = debounceExamTimersRef.current[examId];
+        if (timerId) {
+          window.clearTimeout(timerId);
+          delete debounceExamTimersRef.current[examId];
+        }
+        const safeId = sanitizeFirestoreDocId(exam.id);
+        const existsAlready =
+          knownCloudExamIdsRef.current.has(exam.id) ||
+          knownCloudExamIdsRef.current.has(safeId);
+        try {
+          await saveCloudExam(uid, exam, existsAlready);
+          knownCloudExamIdsRef.current.add(safeId);
+          knownCloudExamIdsRef.current.add(exam.id);
+          if (pendingCloudExamsRef.current[examId] === exam) {
+            delete pendingCloudExamsRef.current[examId];
+          }
+          setCloudSyncError(null);
+        } catch {
+          setCloudSyncError(
+            'Alcune modifiche non sono state ancora salvate nel Cloud. Controlla la connessione e premi "Riprova salvataggio".'
+          );
+        }
+      })
+    );
+  }, [firebaseUser]);
+
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        void flushPendingCloudExamSyncs();
+      }
+    };
+    const handlePageHide = () => {
+      void flushPendingCloudExamSyncs();
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pagehide', handlePageHide);
+    };
+  }, [flushPendingCloudExamSyncs]);
+
+  // Debounced cloud sync per modifiche agli esami (con tracciamento pending + gestione errori)
   const scheduleCloudExamSync = (exam: Exam) => {
     if (!firebaseUser || activeAccount?.source !== 'cloud') return;
     const uid = firebaseUser.uid;
+    pendingCloudExamsRef.current[exam.id] = exam;
     const prevTimer = debounceExamTimersRef.current[exam.id];
     if (prevTimer) window.clearTimeout(prevTimer);
 
     debounceExamTimersRef.current[exam.id] = window.setTimeout(() => {
-      const existsAlready = knownCloudExamIdsRef.current.has(exam.id);
+      delete debounceExamTimersRef.current[exam.id];
+      const safeId = sanitizeFirestoreDocId(exam.id);
+      const existsAlready =
+        knownCloudExamIdsRef.current.has(exam.id) ||
+        knownCloudExamIdsRef.current.has(safeId);
       void saveCloudExam(uid, exam, existsAlready)
         .then(() => {
+          knownCloudExamIdsRef.current.add(safeId);
           knownCloudExamIdsRef.current.add(exam.id);
+          if (pendingCloudExamsRef.current[exam.id] === exam) {
+            delete pendingCloudExamsRef.current[exam.id];
+          }
+          setCloudSyncError(null);
         })
-        .catch(() => {});
+        .catch(() => {
+          setCloudSyncError(
+            `Errore nel salvataggio nel Cloud per "${exam.title}". Premi "Sincronizza Ora nel Cloud" per riprovare.`
+          );
+        });
     }, 1000);
   };
 
@@ -1086,7 +1288,18 @@ export default function App() {
     }));
 
     if (firebaseUser && activeAccount?.source === 'cloud') {
-      void saveCloudSession(firebaseUser.uid, newSession).catch(() => {});
+      const safeSessId = sanitizeFirestoreDocId(newSession.id);
+      void saveCloudSession(firebaseUser.uid, newSession, false)
+        .then(() => {
+          knownCloudSessionIdsRef.current.add(safeSessId);
+          knownCloudSessionIdsRef.current.add(newSession.id);
+          setCloudSyncError(null);
+        })
+        .catch(() => {
+          setCloudSyncError(
+            'Errore nel salvataggio della sessione nel Cloud. Apri Account e premi "Sincronizza Ora nel Cloud".'
+          );
+        });
     }
   };
 
@@ -1125,7 +1338,18 @@ export default function App() {
     }));
 
     if (firebaseUser && activeAccount?.source === 'cloud') {
-      void saveCloudSession(firebaseUser.uid, newSession).catch(() => {});
+      const safeSessId = sanitizeFirestoreDocId(newSession.id);
+      void saveCloudSession(firebaseUser.uid, newSession, false)
+        .then(() => {
+          knownCloudSessionIdsRef.current.add(safeSessId);
+          knownCloudSessionIdsRef.current.add(newSession.id);
+          setCloudSyncError(null);
+        })
+        .catch(() => {
+          setCloudSyncError(
+            'Errore nel salvataggio della sessione manuale nel Cloud. Riprova dalla sezione Account.'
+          );
+        });
     }
   };
 
@@ -1137,9 +1361,11 @@ export default function App() {
       ),
     }));
     if (firebaseUser && activeAccount?.source === 'cloud') {
-      void updateCloudSessionTopics(firebaseUser.uid, sessionId, topicsStudied).catch(
-        () => {}
-      );
+      void updateCloudSessionTopics(firebaseUser.uid, sessionId, topicsStudied)
+        .then(() => setCloudSyncError(null))
+        .catch(() => {
+          setCloudSyncError('Errore durante l’aggiornamento degli argomenti nel Cloud.');
+        });
     }
   };
 
@@ -1149,7 +1375,12 @@ export default function App() {
       sessions: acc.sessions.filter((s) => s.id !== sessionId),
     }));
     if (firebaseUser && activeAccount?.source === 'cloud') {
-      void deleteCloudSession(firebaseUser.uid, sessionId).catch(() => {});
+      const safeSessId = sanitizeFirestoreDocId(sessionId);
+      knownCloudSessionIdsRef.current.delete(sessionId);
+      knownCloudSessionIdsRef.current.delete(safeSessId);
+      void deleteCloudSession(firebaseUser.uid, sessionId).catch(() => {
+        setCloudSyncError('Errore durante l’eliminazione della sessione dal Cloud.');
+      });
     }
   };
 
@@ -1161,11 +1392,22 @@ export default function App() {
     setSelectedTimerExamId(newExam.id);
     setSelectedNotesExamId(newExam.id);
     if (firebaseUser && activeAccount?.source === 'cloud') {
+      const safeId = sanitizeFirestoreDocId(newExam.id);
+      pendingCloudExamsRef.current[newExam.id] = newExam;
       void saveCloudExam(firebaseUser.uid, newExam, false)
         .then(() => {
+          knownCloudExamIdsRef.current.add(safeId);
           knownCloudExamIdsRef.current.add(newExam.id);
+          if (pendingCloudExamsRef.current[newExam.id] === newExam) {
+            delete pendingCloudExamsRef.current[newExam.id];
+          }
+          setCloudSyncError(null);
         })
-        .catch(() => {});
+        .catch(() => {
+          setCloudSyncError(
+            `Errore nel salvataggio nel Cloud dell’esame "${newExam.title}". Apri Account e premi "Sincronizza Ora nel Cloud".`
+          );
+        });
     }
   };
 
@@ -1175,8 +1417,18 @@ export default function App() {
       exams: acc.exams.filter((e) => e.id !== examId),
     }));
     if (firebaseUser && activeAccount?.source === 'cloud') {
+      const safeId = sanitizeFirestoreDocId(examId);
+      const timerId = debounceExamTimersRef.current[examId];
+      if (timerId) {
+        window.clearTimeout(timerId);
+        delete debounceExamTimersRef.current[examId];
+      }
+      delete pendingCloudExamsRef.current[examId];
       knownCloudExamIdsRef.current.delete(examId);
-      void deleteCloudExam(firebaseUser.uid, examId).catch(() => {});
+      knownCloudExamIdsRef.current.delete(safeId);
+      void deleteCloudExam(firebaseUser.uid, examId).catch(() => {
+        setCloudSyncError('Errore durante l’eliminazione dell’esame dal Cloud.');
+      });
     }
   };
 
@@ -1551,59 +1803,98 @@ export default function App() {
   const handleSignInGoogle = async () => {
     setIsCloudSyncing(true);
     setCloudStatusMessage(null);
+    setCloudSyncError(null);
     try {
       await signInWithPopup(auth, googleProvider);
-    } catch {
-      setCloudStatusMessage(
-        'Accesso con Google annullato o bloccato dal browser. Puoi comunque usare gli account locali salvati sul dispositivo.'
-      );
+    } catch (err) {
+      setCloudSyncError(formatFirebaseAuthErrorItalian(err));
       setIsCloudSyncing(false);
     }
   };
 
   const handleSignOutGoogle = async () => {
     try {
+      await flushPendingCloudExamSyncs();
       await signOut(auth);
       setCloudStatusMessage('Disconnesso da Google Cloud.');
+      setCloudSyncError(null);
     } catch {
       // Ignore
     }
   };
 
-  const handlePushCurrentToCloud = async () => {
-    if (!firebaseUser || !activeAccount) return;
+  const syncAccountPayloadToCloud = async (sourceAccount: StudentAccount, switchToCloudAfter: boolean) => {
+    if (!firebaseUser) return;
     setIsCloudSyncing(true);
+    setCloudSyncError(null);
     try {
+      await flushPendingCloudExamSyncs();
       await saveCloudProfile(
         firebaseUser.uid,
         {
-          firstName: activeAccount.firstName,
-          lastName: activeAccount.lastName,
-          degreeCourse: activeAccount.degreeCourse,
+          firstName: sourceAccount.firstName,
+          lastName: sourceAccount.lastName,
+          degreeCourse: sourceAccount.degreeCourse,
           email: firebaseUser.email || '',
-          friendCode: activeAccount.friendCode,
-          weeklyCapacity: activeAccount.weeklyCapacity,
+          friendCode: sourceAccount.friendCode,
+          weeklyCapacity: sourceAccount.weeklyCapacity,
         },
         cloudProfileExistsRef.current
       );
       cloudProfileExistsRef.current = true;
 
-      for (const ex of activeAccount.exams) {
-        const existsAlready = knownCloudExamIdsRef.current.has(ex.id);
-        await saveCloudExam(firebaseUser.uid, ex, existsAlready);
+      const plan = computeLocalToCloudMigrationPlan({
+        localExams: sourceAccount.exams,
+        localSessions: sourceAccount.sessions,
+        existingCloudExamIds: knownCloudExamIdsRef.current,
+        existingCloudSessionIds: knownCloudSessionIdsRef.current,
+      });
+
+      for (const ex of plan.examsToCreate) {
+        const safeId = sanitizeFirestoreDocId(ex.id);
+        await saveCloudExam(firebaseUser.uid, ex, false);
+        knownCloudExamIdsRef.current.add(safeId);
         knownCloudExamIdsRef.current.add(ex.id);
       }
-      for (const s of activeAccount.sessions.slice(0, 50)) {
-        await saveCloudSession(firebaseUser.uid, s);
+      for (const ex of plan.examsToUpdate) {
+        const safeId = sanitizeFirestoreDocId(ex.id);
+        await saveCloudExam(firebaseUser.uid, ex, true);
+        knownCloudExamIdsRef.current.add(safeId);
+        knownCloudExamIdsRef.current.add(ex.id);
       }
+      for (const s of plan.sessionsToCreate) {
+        const safeId = sanitizeFirestoreDocId(s.id);
+        await saveCloudSession(firebaseUser.uid, s, false);
+        knownCloudSessionIdsRef.current.add(safeId);
+        knownCloudSessionIdsRef.current.add(s.id);
+      }
+
+      if (switchToCloudAfter) {
+        setActiveAccountId(`cloud-${firebaseUser.uid}`);
+      }
+
       setCloudStatusMessage(
-        `Sincronizzati ${activeAccount.exams.length} esami e ${activeAccount.sessions.length} sessioni su Firebase.`
+        `Sincronizzati nel Cloud ${sourceAccount.exams.length} esami e ${plan.sessionsToCreate.length} nuove sessioni (${plan.skippedSessionCount} già presenti). I dati sono ora disponibili su tutti i tuoi dispositivi.`
       );
     } catch {
-      setCloudStatusMessage('Errore durante il salvataggio su Firebase. Riprova tra poco.');
+      setCloudSyncError(
+        'Errore durante il salvataggio nel Cloud. Verifica la connessione e premi "Riprova salvataggio".'
+      );
     } finally {
       setIsCloudSyncing(false);
     }
+  };
+
+  const handlePushCurrentToCloud = async () => {
+    if (!firebaseUser || !activeAccount) return;
+    await syncAccountPayloadToCloud(activeAccount, activeAccount.source === 'local');
+  };
+
+  const handleImportLocalAccountToCloud = async (localAccountId: string) => {
+    if (!firebaseUser) return;
+    const localAcc = accounts.find((a) => a.id === localAccountId);
+    if (!localAcc) return;
+    await syncAccountPayloadToCloud(localAcc, true);
   };
 
   const handleOpenExamNotes = (examId: string) => {
@@ -1855,22 +2146,22 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
-      {/* Top Bar Contract: Brand | 5 single-line nav links | Account + Nuovo Esame */}
-      <header className="no-print flex items-center justify-between gap-6 px-6 py-4 bg-white border-b border-slate-200 sticky top-0 z-30">
+      {/* Top Bar Contract: Brand | 6 single-line nav links | Account + Cloud/Nuovo Esame */}
+      <header className="no-print flex flex-wrap lg:flex-nowrap items-center justify-between gap-x-4 gap-y-2 px-4 sm:px-6 py-3.5 bg-white border-b border-slate-200 sticky top-0 z-30">
         <a
           href="#oggi"
           onClick={(e) => {
             e.preventDefault();
             setActiveTab('oggi');
           }}
-          className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+          className="text-base sm:text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
         >
           MedPlan Studio
         </a>
 
         <nav
           aria-label="Navigazione principale"
-          className="flex items-center gap-5 text-sm font-medium text-slate-600 overflow-x-auto"
+          className="order-3 lg:order-2 w-full lg:w-auto flex items-center gap-4 text-sm font-medium text-slate-600 overflow-x-auto pb-0.5 lg:pb-0"
         >
           <button
             type="button"
@@ -1950,7 +2241,7 @@ export default function App() {
           </button>
         </nav>
 
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="order-2 lg:order-3 flex items-center gap-1.5 sm:gap-2 shrink-0">
           <button
             type="button"
             data-testid="topbar-account-btn"
@@ -1959,13 +2250,17 @@ export default function App() {
               setActiveTab('account');
             }}
             aria-label={`Apri gestione account e amici (${activeFullName})`}
-            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 max-w-[210px] ${
+            className={`inline-flex items-center gap-1.5 px-2 sm:px-3 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 max-w-[100px] sm:max-w-[200px] ${
               activeTab === 'account'
                 ? 'bg-blue-50 text-blue-800 border-blue-200'
                 : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100 hover:text-slate-900'
             }`}
           >
-            <User className="w-3.5 h-3.5 shrink-0" />
+            {activeAccount?.source === 'cloud' ? (
+              <Cloud className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+            ) : (
+              <User className="w-3.5 h-3.5 shrink-0" />
+            )}
             <span className="truncate">{activeFullName}</span>
             {incomingFriendRequestCount > 0 && (
               <span className="font-mono text-[11px] font-bold text-blue-700 shrink-0">
@@ -1974,15 +2269,31 @@ export default function App() {
             )}
           </button>
 
+          {!firebaseUser && (
+            <button
+              type="button"
+              data-testid="topbar-cloud-signin-btn"
+              disabled={isCloudSyncing}
+              onClick={handleSignInGoogle}
+              aria-label="Accedi con Google per sincronizzare su più dispositivi"
+              className="inline-flex items-center gap-1.5 px-2 sm:px-3 py-2 text-xs font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+            >
+              <Cloud className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">Accedi Cloud</span>
+              <span className="sm:hidden">Cloud</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => {
               setPrefilledExamDate(undefined);
               setIsNewExamModalOpen(true);
             }}
-            className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            className="px-2.5 sm:px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
           >
-            Nuovo Esame
+            <span className="hidden sm:inline">Nuovo Esame</span>
+            <span className="sm:hidden">+ Esame</span>
           </button>
         </div>
       </header>
@@ -2121,6 +2432,7 @@ export default function App() {
             cloudUserEmail={firebaseUser?.email || null}
             isCloudSyncing={isCloudSyncing}
             cloudStatusMessage={cloudStatusMessage}
+            cloudSyncError={cloudSyncError}
             friendships={activeFriendships}
             friendActionMessage={friendActionMessage}
             friendActionError={friendActionError}
@@ -2133,6 +2445,7 @@ export default function App() {
             onSignInGoogle={handleSignInGoogle}
             onSignOutGoogle={handleSignOutGoogle}
             onPushCurrentToCloud={handlePushCurrentToCloud}
+            onImportLocalAccountToCloud={handleImportLocalAccountToCloud}
             onSendFriendRequestByCode={handleSendFriendRequestByCode}
             onRespondFriendRequest={handleRespondFriendRequest}
             onRemoveFriendship={handleRemoveFriendship}
