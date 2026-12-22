@@ -1,0 +1,421 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Hardened Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidFriendCode(code) {
+      return code is string && code.size() >= 4 && code.size() <= 24 && code.matches('^[A-Z0-9\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidDateString(val) {
+      return val is string && val.size() == 10 && val.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function friendshipDocId(uidA, uidB) {
+      return uidA < uidB ? (uidA + '_' + uidB) : (uidB + '_' + uidA);
+    }
+
+    // Relational Master Gate for Mutual Read Access between Accepted Friends
+    function isAcceptedFriend(targetUserId) {
+      let fid = friendshipDocId(request.auth.uid, targetUserId);
+      return isVerifiedUser()
+        && request.auth.uid != targetUserId
+        && exists(/databases/$(database)/documents/friendships/$(fid))
+        && get(/databases/$(database)/documents/friendships/$(fid)).data.status == 'accepted';
+    }
+
+    // --- Validation Blueprints (Anti-Update-Gap) ---
+    function isValidUserProfile(data, userId) {
+      return data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.firstName is string
+        && data.firstName.size() >= 1
+        && data.firstName.size() <= 80
+        && data.lastName is string
+        && data.lastName.size() >= 1
+        && data.lastName.size() <= 80
+        && data.degreeCourse is string
+        && data.degreeCourse.size() >= 1
+        && data.degreeCourse.size() <= 120
+        && (!('email' in data) || (data.email is string && data.email.size() <= 160))
+        && (!('friendCode' in data) || isValidFriendCode(data.friendCode))
+        && (!('weeklyCapacity' in data) || data.weeklyCapacity is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPublicProfile(data, userId) {
+      return data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.firstName is string
+        && data.firstName.size() >= 1
+        && data.firstName.size() <= 80
+        && data.lastName is string
+        && data.lastName.size() >= 1
+        && data.lastName.size() <= 80
+        && data.degreeCourse is string
+        && data.degreeCourse.size() >= 1
+        && data.degreeCourse.size() <= 120
+        && isValidFriendCode(data.friendCode)
+        && (!('weeklyCapacity' in data) || data.weeklyCapacity is map)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFriendCodeIndex(data) {
+      return data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.firstName is string
+        && data.firstName.size() >= 1
+        && data.firstName.size() <= 80
+        && data.lastName is string
+        && data.lastName.size() >= 1
+        && data.lastName.size() <= 80
+        && data.degreeCourse is string
+        && data.degreeCourse.size() >= 1
+        && data.degreeCourse.size() <= 120
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFriendship(data, friendshipId) {
+      return data.userIds is list
+        && data.userIds.size() == 2
+        && data.userIds[0] is string
+        && data.userIds[1] is string
+        && isValidId(data.userIds[0])
+        && isValidId(data.userIds[1])
+        && data.userIds[0] < data.userIds[1]
+        && friendshipId == (data.userIds[0] + '_' + data.userIds[1])
+        && data.requesterId is string
+        && isValidId(data.requesterId)
+        && data.recipientId is string
+        && isValidId(data.recipientId)
+        && data.requesterId != data.recipientId
+        && (
+          (data.userIds[0] == data.requesterId && data.userIds[1] == data.recipientId) ||
+          (data.userIds[0] == data.recipientId && data.userIds[1] == data.requesterId)
+        )
+        && data.requesterName is string
+        && data.requesterName.size() >= 1
+        && data.requesterName.size() <= 160
+        && data.requesterDegree is string
+        && data.requesterDegree.size() >= 1
+        && data.requesterDegree.size() <= 120
+        && data.recipientName is string
+        && data.recipientName.size() >= 1
+        && data.recipientName.size() <= 160
+        && data.recipientDegree is string
+        && data.recipientDegree.size() >= 1
+        && data.recipientDegree.size() <= 120
+        && data.status is string
+        && data.status in ['pending', 'accepted', 'declined']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidExam(data, userId) {
+      return data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 160
+        && data.professor is string
+        && data.professor.size() <= 120
+        && data.cfu is number
+        && data.cfu >= 1
+        && data.cfu <= 30
+        && data.color is string
+        && data.color in ['blue', 'emerald', 'amber', 'rose', 'indigo', 'teal']
+        && isValidDateString(data.startDate)
+        && isValidDateString(data.examDate)
+        && data.totalPages is number
+        && data.totalPages >= 1
+        && data.totalPages <= 20000
+        && data.repetitions is number
+        && data.repetitions >= 1
+        && data.repetitions <= 20
+        && (!('studyMode' in data) || (data.studyMode is string && data.studyMode in ['medicina', 'ingegneria']))
+        && (!('oralExamDate' in data) || data.oralExamDate == '' || isValidDateString(data.oralExamDate))
+        && (!('totalExercises' in data) || (data.totalExercises is number && data.totalExercises >= 0 && data.totalExercises <= 5000))
+        && (!('totalPastPapers' in data) || (data.totalPastPapers is number && data.totalPastPapers >= 0 && data.totalPastPapers <= 500))
+        && (!('bufferDays' in data) || (data.bufferDays is number && data.bufferDays >= 0 && data.bufferDays <= 14))
+        && (!('chapters' in data) || (data.chapters is list && data.chapters.size() <= 100 && (data.chapters.size() == 0 || data.chapters[0] is map)))
+        && (!('milestones' in data) || (data.milestones is list && data.milestones.size() <= 100 && (data.milestones.size() == 0 || data.milestones[0] is map)))
+        && (!('mockExams' in data) || (data.mockExams is list && data.mockExams.size() <= 100 && (data.mockExams.size() == 0 || data.mockExams[0] is map)))
+        && (!('writtenExamDurationMinutes' in data) || (data.writtenExamDurationMinutes is number && data.writtenExamDurationMinutes >= 30 && data.writtenExamDurationMinutes <= 360))
+        && (!('exerciseTypes' in data) || (data.exerciseTypes is list && data.exerciseTypes.size() <= 60 && (data.exerciseTypes.size() == 0 || data.exerciseTypes[0] is map)))
+        && (!('partials' in data) || (data.partials is list && data.partials.size() <= 20 && (data.partials.size() == 0 || data.partials[0] is map)))
+        && (!('targetGrade' in data) || (data.targetGrade is number && data.targetGrade >= 18 && data.targetGrade <= 30))
+        && (!('theoremProofs' in data) || (data.theoremProofs is list && data.theoremProofs.size() <= 100 && (data.theoremProofs.size() == 0 || data.theoremProofs[0] is map)))
+        && (!('isBlockingPrerequisite' in data) || data.isBlockingPrerequisite is bool)
+        && (!('unlocksExams' in data) || (data.unlocksExams is string && data.unlocksExams.size() <= 200))
+        && data.dailyLogs is map
+        && data.notes is list
+        && data.notes.size() <= 200
+        && (data.notes.size() == 0 || data.notes[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStudySession(data, userId) {
+      return data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.examId is string
+        && isValidId(data.examId)
+        && data.examTitle is string
+        && data.examTitle.size() >= 1
+        && data.examTitle.size() <= 160
+        && isValidDateString(data.date)
+        && data.startedAt is string
+        && data.startedAt.size() >= 1
+        && data.startedAt.size() <= 40
+        && data.durationMinutes is number
+        && data.durationMinutes >= 1
+        && data.durationMinutes <= 1440
+        && data.pagesCompleted is number
+        && data.pagesCompleted >= 0
+        && data.pagesCompleted <= 2000
+        && (!('exercisesCompleted' in data) || (data.exercisesCompleted is number && data.exercisesCompleted >= 0 && data.exercisesCompleted <= 500))
+        && (!('mockScore' in data) || (data.mockScore is number && data.mockScore >= 0 && data.mockScore <= 31))
+        && data.topicsStudied is string
+        && data.topicsStudied.size() <= 500
+        && data.mode is string
+        && data.mode.size() >= 1
+        && data.mode.size() <= 60
+        && data.createdAt is timestamp;
+    }
+
+    // --- Collection: /users/{userId} (PII Isolated to Owner Only) ---
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && incoming().keys().hasAll(['ownerId', 'firstName', 'lastName', 'degreeCourse', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'firstName', 'lastName', 'degreeCourse', 'email', 'friendCode', 'weeklyCapacity', 'createdAt', 'updatedAt'])
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['firstName', 'lastName', 'degreeCourse', 'email', 'friendCode', 'weeklyCapacity', 'updatedAt']);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      // --- Subcollection: /users/{userId}/exams/{examId} ---
+      // Modifica solo al proprietario; lettura consentita anche agli amici accettati
+      match /exams/{examId} {
+        allow get: if (isOwner(userId) || isAcceptedFriend(userId))
+          && isValidId(userId)
+          && isValidId(examId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if (isOwner(userId) || isAcceptedFriend(userId))
+          && resource.data.ownerId == userId;
+
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(examId)
+          && incoming().keys().hasAll(['ownerId', 'title', 'professor', 'cfu', 'color', 'startDate', 'examDate', 'totalPages', 'repetitions', 'dailyLogs', 'notes', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly([
+            'ownerId', 'title', 'professor', 'cfu', 'color', 'startDate', 'examDate',
+            'totalPages', 'repetitions', 'studyMode', 'oralExamDate', 'totalExercises',
+            'totalPastPapers', 'bufferDays', 'chapters', 'milestones', 'mockExams',
+            'writtenExamDurationMinutes', 'exerciseTypes', 'partials', 'targetGrade',
+            'theoremProofs', 'isBlockingPrerequisite', 'unlocksExams',
+            'dailyLogs', 'notes', 'createdAt', 'updatedAt'
+          ])
+          && isValidExam(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(examId)
+          && isValidExam(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'professor', 'cfu', 'color', 'startDate', 'examDate',
+            'totalPages', 'repetitions', 'studyMode', 'oralExamDate', 'totalExercises',
+            'totalPastPapers', 'bufferDays', 'chapters', 'milestones', 'mockExams',
+            'writtenExamDurationMinutes', 'exerciseTypes', 'partials', 'targetGrade',
+            'theoremProofs', 'isBlockingPrerequisite', 'unlocksExams',
+            'dailyLogs', 'notes', 'updatedAt'
+          ]);
+
+        allow delete: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(examId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+
+      // --- Subcollection: /users/{userId}/sessions/{sessionId} (Privato al solo proprietario) ---
+      match /sessions/{sessionId} {
+        allow get: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(sessionId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(sessionId)
+          && incoming().keys().hasAll(['ownerId', 'examId', 'examTitle', 'date', 'startedAt', 'durationMinutes', 'pagesCompleted', 'topicsStudied', 'mode', 'createdAt'])
+          && incoming().keys().hasOnly(['ownerId', 'examId', 'examTitle', 'date', 'startedAt', 'durationMinutes', 'pagesCompleted', 'exercisesCompleted', 'mockScore', 'topicsStudied', 'mode', 'createdAt'])
+          && isValidStudySession(incoming(), userId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(sessionId)
+          && isValidStudySession(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().diff(existing()).affectedKeys().hasOnly(['topicsStudied', 'pagesCompleted', 'durationMinutes']);
+
+        allow delete: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(sessionId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+    }
+
+    // --- Collection: /publicProfiles/{userId} (No PII: solo nome, cognome, corso, codice amico, ritmo settimanale) ---
+    match /publicProfiles/{userId} {
+      allow get: if (isOwner(userId) || isAcceptedFriend(userId)) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && incoming().keys().hasAll(['ownerId', 'firstName', 'lastName', 'degreeCourse', 'friendCode', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'firstName', 'lastName', 'degreeCourse', 'friendCode', 'weeklyCapacity', 'updatedAt'])
+        && isValidPublicProfile(incoming(), userId)
+        && incoming().updatedAt == request.time;
+
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidPublicProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['firstName', 'lastName', 'degreeCourse', 'friendCode', 'weeklyCapacity', 'updatedAt']);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+    }
+
+    // --- Collection: /friendCodes/{code} (Lookup esatto per Codice Amico, niente list scraping) ---
+    match /friendCodes/{code} {
+      allow get: if isVerifiedUser() && isValidFriendCode(code);
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidFriendCode(code)
+        && incoming().keys().hasAll(['ownerId', 'firstName', 'lastName', 'degreeCourse', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'firstName', 'lastName', 'degreeCourse', 'updatedAt'])
+        && isValidFriendCodeIndex(incoming())
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidFriendCode(code)
+        && existing().ownerId == request.auth.uid
+        && isValidFriendCodeIndex(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['firstName', 'lastName', 'degreeCourse', 'updatedAt']);
+
+      allow delete: if isVerifiedUser()
+        && isValidFriendCode(code)
+        && existing().ownerId == request.auth.uid;
+    }
+
+    // --- Collection: /friendships/{friendshipId} (Amicizie bilaterali e consenso reciproco) ---
+    match /friendships/{friendshipId} {
+      allow get: if isVerifiedUser()
+        && isValidId(friendshipId)
+        && (request.auth.uid == existing().requesterId || request.auth.uid == existing().recipientId);
+
+      allow list: if isVerifiedUser()
+        && request.auth.uid in resource.data.userIds;
+
+      allow create: if isVerifiedUser()
+        && isValidId(friendshipId)
+        && incoming().keys().hasAll(['userIds', 'requesterId', 'recipientId', 'requesterName', 'requesterDegree', 'recipientName', 'recipientDegree', 'status', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['userIds', 'requesterId', 'recipientId', 'requesterName', 'requesterDegree', 'recipientName', 'recipientDegree', 'status', 'createdAt', 'updatedAt'])
+        && isValidFriendship(incoming(), friendshipId)
+        && incoming().requesterId == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/publicProfiles/$(incoming().recipientId));
+
+      allow update: if isVerifiedUser()
+        && isValidId(friendshipId)
+        && isValidFriendship(incoming(), friendshipId)
+        && incoming().userIds == existing().userIds
+        && incoming().requesterId == existing().requesterId
+        && incoming().recipientId == existing().recipientId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        // Solo il destinatario può accettare o rifiutare una richiesta pendente (Terminal State Locking)
+        && existing().status == 'pending'
+        && existing().recipientId == request.auth.uid
+        && incoming().status in ['accepted', 'declined']
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+
+      allow delete: if isVerifiedUser()
+        && isValidId(friendshipId)
+        && (request.auth.uid == existing().requesterId || request.auth.uid == existing().recipientId);
+    }
+  }
+}

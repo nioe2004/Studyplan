@@ -7,22 +7,37 @@ import {
   RotateCcw,
   Plus,
   CheckCircle2,
+  Circle,
   GraduationCap,
+  ShieldCheck,
+  Flag,
 } from 'lucide-react';
 import {
   Exam,
+  ExamMilestone,
   ExamPlanSummary,
+  WeeklyCapacityMap,
   parseISODate,
   formatISODate,
   formatItalianDate,
   DayScheduleSlot,
 } from '../utils/studyPlanner';
+import { WeeklyCapacityBar } from './WeeklyCapacityBar';
 
 interface CalendarScheduleViewProps {
   todayDate: string;
   exams: Exam[];
   plans: Record<string, ExamPlanSummary>;
+  weeklyCapacity: WeeklyCapacityMap;
+  onChangeDayCapacity: (weekday: number, nextCapacity: number) => void;
+  onResetWeeklyCapacity: () => void;
   onUpdateDailyPages: (examId: string, date: string, pagesCompleted: number, confirmed?: boolean) => void;
+  onUpdateDailyEngineeringProgress: (
+    examId: string,
+    date: string,
+    updates: { exercisesCompleted?: number; pastPapersCompleted?: number }
+  ) => void;
+  onToggleMilestone: (examId: string, milestoneId: string) => void;
   onToggleSkipDay: (examId: string, date: string) => void;
   onToggleSkipAllExamsOnDate: (date: string, skip: boolean) => void;
   onOpenNewExamOnDate: (examDate: string) => void;
@@ -49,7 +64,12 @@ export const CalendarScheduleView: React.FC<CalendarScheduleViewProps> = ({
   todayDate,
   exams,
   plans,
+  weeklyCapacity,
+  onChangeDayCapacity,
+  onResetWeeklyCapacity,
   onUpdateDailyPages,
+  onUpdateDailyEngineeringProgress,
+  onToggleMilestone,
   onToggleSkipDay,
   onToggleSkipAllExamsOnDate,
   onOpenNewExamOnDate,
@@ -156,9 +176,21 @@ export const CalendarScheduleView: React.FC<CalendarScheduleViewProps> = ({
     })
     .filter((entry) => entry.slot !== undefined);
 
+  // Milestone in scadenza nella data selezionata
+  const selectedDateMilestones: Array<{ exam: Exam; milestone: ExamMilestone }> = [];
+  exams.forEach((exam) => {
+    (exam.milestones || []).forEach((ms) => {
+      if (ms.dueDate === selectedDate) {
+        selectedDateMilestones.push({ exam, milestone: ms });
+      }
+    });
+  });
+
   const allSkippedOnSelectedDate =
     selectedDateExamEntries.length > 0 &&
-    selectedDateExamEntries.every((e) => e.slot?.isExamDay || e.slot?.skipped);
+    selectedDateExamEntries.every(
+      (e) => e.slot?.isExamDay || e.slot?.isOralExamDay || e.slot?.skipped
+    );
 
   const activeTableExam =
     exams.find((e) => e.id === tableExamId) || exams[0] || null;
@@ -229,6 +261,13 @@ export const CalendarScheduleView: React.FC<CalendarScheduleViewProps> = ({
         </div>
       </div>
 
+      {/* Ritmo settimanale (giorni fissi di riposo / reparto / tirocinio) */}
+      <WeeklyCapacityBar
+        weeklyCapacity={weeklyCapacity}
+        onChangeDayCapacity={onChangeDayCapacity}
+        onResetAll={onResetWeeklyCapacity}
+      />
+
       {/* Griglia Calendario + Pannello Laterale Dettaglio Giorno */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Griglia Mensile (8 colonne) */}
@@ -256,6 +295,16 @@ export const CalendarScheduleView: React.FC<CalendarScheduleViewProps> = ({
                   slot: slotByExamAndDate[exam.id]?.[cell.dateStr],
                 }))
                 .filter((item) => item.slot !== undefined);
+
+              // Milestone / Consegne in scadenza in questa data
+              const dayMilestones: Array<{ exam: Exam; milestone: ExamMilestone }> = [];
+              visibleExams.forEach((exam) => {
+                (exam.milestones || []).forEach((ms) => {
+                  if (ms.dueDate === cell.dateStr) {
+                    dayMilestones.push({ exam, milestone: ms });
+                  }
+                });
+              });
 
               return (
                 <button
@@ -291,17 +340,83 @@ export const CalendarScheduleView: React.FC<CalendarScheduleViewProps> = ({
                   </div>
 
                   <div className="mt-1.5 space-y-1 w-full">
+                    {dayMilestones.slice(0, 1).map(({ milestone }) => (
+                      <div
+                        key={milestone.id}
+                        className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold truncate ${
+                          milestone.completed
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200 line-through'
+                            : 'bg-teal-50 text-teal-900 border-teal-200'
+                        }`}
+                        title={`CONSEGNA: ${milestone.title}`}
+                      >
+                        CONSEGNA: {milestone.title}
+                      </div>
+                    ))}
+
                     {daySlots.slice(0, 3).map(({ exam, slot }) => {
                       if (!slot) return null;
 
                       if (slot.isExamDay) {
+                        const isEng = exam.studyMode === 'ingegneria' || Boolean(exam.oralExamDate);
                         return (
                           <div
                             key={exam.id}
                             className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-semibold truncate"
-                            title={`ESAME: ${exam.title} (Escluso dallo studio)`}
+                            title={`${isEng ? 'SCRITTO' : 'ESAME'}: ${exam.title} (Escluso dallo studio)`}
                           >
-                            ESAME: {exam.title}
+                            {isEng ? 'SCRITTO' : 'ESAME'}: {exam.title}
+                          </div>
+                        );
+                      }
+
+                      if (slot.isOralExamDay) {
+                        return (
+                          <div
+                            key={exam.id}
+                            className="px-1.5 py-0.5 rounded bg-indigo-700 text-white text-[10px] font-semibold truncate"
+                            title={`ORALE: ${exam.title}`}
+                          >
+                            ORALE: {exam.title}
+                          </div>
+                        );
+                      }
+
+                      if (slot.isOralPrepDay) {
+                        return (
+                          <div
+                            key={exam.id}
+                            className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 text-[10px] font-mono tabular-nums truncate flex items-center justify-between"
+                            title={`Preparazione Orale: ${exam.title} (teoremi e dimostrazioni)`}
+                          >
+                            <span className="truncate mr-1">{exam.title.slice(0, 8)}</span>
+                            <span className="font-semibold shrink-0">Orale</span>
+                          </div>
+                        );
+                      }
+
+                      if (slot.isBufferDay) {
+                        return (
+                          <div
+                            key={exam.id}
+                            className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-900 border border-indigo-200 text-[10px] font-mono tabular-nums truncate flex items-center justify-between"
+                            title={`Giorno Cuscinetto Pre-Esame: ${exam.title} (solo ripasso orale, 0 pag. nuove)`}
+                          >
+                            <span className="truncate mr-1">{exam.title.slice(0, 9)}</span>
+                            <span className="font-semibold shrink-0">Ripasso</span>
+                          </div>
+                        );
+                      }
+
+                      if (slot.isRestDay) {
+                        return (
+                          <div
+                            key={exam.id}
+                            className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 border border-slate-200 text-[10px] font-mono tabular-nums truncate flex items-center justify-between"
+                            title={`Riposo / Reparto fisso: ${exam.title} (0 pag. pianificate)`}
+                          >
+                            <span className="truncate mr-1">{exam.title.slice(0, 9)}</span>
+                            <span className="shrink-0">Riposo</span>
                           </div>
                         );
                       }
@@ -317,7 +432,10 @@ export const CalendarScheduleView: React.FC<CalendarScheduleViewProps> = ({
                         );
                       }
 
-                      const hasDone = slot.pagesCompleted > 0;
+                      const hasDone = slot.pagesCompleted > 0 || slot.exercisesCompleted > 0;
+                      const isHalf = slot.dayCapacityFactor === 0.5;
+                      const exSuffix =
+                        slot.plannedExercises > 0 ? `·${slot.plannedExercises}e` : '';
                       return (
                         <div
                           key={exam.id}
@@ -326,14 +444,16 @@ export const CalendarScheduleView: React.FC<CalendarScheduleViewProps> = ({
                               ? 'bg-emerald-50 text-emerald-900 border border-emerald-200'
                               : hasDone
                               ? 'bg-blue-50 text-blue-900 border border-blue-200'
+                              : isHalf
+                              ? 'bg-amber-50/70 text-amber-900 border border-amber-200'
                               : 'bg-slate-100 text-slate-700'
                           }`}
                         >
-                          <span className="truncate mr-1">{exam.title.slice(0, 9)}</span>
+                          <span className="truncate mr-1">{exam.title.slice(0, 8)}</span>
                           <span className="font-bold shrink-0">
                             {slot.isPast || slot.isToday
                               ? `${slot.pagesCompleted}/${slot.plannedPages}p`
-                              : `${slot.plannedPages}p`}
+                              : `${slot.plannedPages}p${exSuffix}${isHalf ? ' ½' : ''}`}
                           </span>
                         </div>
                       );
@@ -369,14 +489,47 @@ export const CalendarScheduleView: React.FC<CalendarScheduleViewProps> = ({
             </button>
           </div>
 
-          {selectedDateExamEntries.length === 0 ? (
+          {selectedDateMilestones.length > 0 && (
+            <div className="space-y-2">
+              {selectedDateMilestones.map(({ exam, milestone }) => (
+                <div
+                  key={milestone.id}
+                  className="p-3 rounded-lg bg-teal-50 border border-teal-200 flex items-start justify-between gap-2"
+                >
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-teal-950">
+                      <Flag className="w-3.5 h-3.5 text-teal-700 shrink-0" />
+                      <span>CONSEGNA · {milestone.title}</span>
+                    </div>
+                    <div className="text-[11px] text-teal-800">
+                      {exam.title} ({milestone.category})
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onToggleMilestone(exam.id, milestone.id)}
+                    className="p-1 text-teal-800 hover:text-emerald-700 shrink-0"
+                    aria-label={`Segna milestone ${milestone.title} come completata`}
+                  >
+                    {milestone.completed ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                    ) : (
+                      <Circle className="w-4 h-4 text-teal-600" />
+                    )}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {selectedDateExamEntries.length === 0 && selectedDateMilestones.length === 0 ? (
             <div className="py-6 text-center space-y-2">
               <CalendarIcon className="w-6 h-6 text-slate-400 mx-auto" />
               <p className="text-xs text-slate-500">
                 Nessun esame ha studio attivo in questa data.
               </p>
             </div>
-          ) : (
+          ) : selectedDateExamEntries.length === 0 ? null : (
             <>
               {/* Azione rapida sull'intera giornata */}
               <div className="flex items-center justify-between gap-2 bg-slate-50 p-2.5 rounded-lg border border-slate-200">
@@ -409,6 +562,7 @@ export const CalendarScheduleView: React.FC<CalendarScheduleViewProps> = ({
                   if (!slot) return null;
 
                   if (slot.isExamDay) {
+                    const isEng = exam.studyMode === 'ingegneria' || Boolean(exam.oralExamDate);
                     return (
                       <div
                         key={exam.id}
@@ -416,10 +570,78 @@ export const CalendarScheduleView: React.FC<CalendarScheduleViewProps> = ({
                       >
                         <div className="flex items-center gap-2 text-rose-900 font-bold text-xs">
                           <GraduationCap className="w-4 h-4 text-rose-700 shrink-0" />
-                          <span>GIORNO D’ESAME: {exam.title}</span>
+                          <span>
+                            {isEng ? 'PROVA SCRITTA' : 'GIORNO D’ESAME'}: {exam.title}
+                          </span>
                         </div>
                         <p className="text-xs text-rose-800">
-                          Questa data è il giorno dell’appello. Come richiesto, <strong>0 pagine</strong> sono assegnate a questa giornata; tutto il carico è distribuito nei giorni precedenti.
+                          Questa data è il giorno dell’appello. <strong>0 pagine</strong> e <strong>0 esercizi</strong> sono assegnati a questa giornata; tutto il carico è distribuito nei giorni precedenti.
+                        </p>
+                      </div>
+                    );
+                  }
+
+                  if (slot.isOralExamDay) {
+                    return (
+                      <div
+                        key={exam.id}
+                        className="p-3.5 rounded-lg bg-indigo-50 border border-indigo-200 space-y-1.5"
+                      >
+                        <div className="flex items-center gap-2 text-indigo-950 font-bold text-xs">
+                          <GraduationCap className="w-4 h-4 text-indigo-700 shrink-0" />
+                          <span>PROVA ORALE: {exam.title}</span>
+                        </div>
+                        <p className="text-xs text-indigo-900">
+                          Giorno della prova orale dopo lo scritto del {formatItalianDate(exam.examDate)}.
+                        </p>
+                      </div>
+                    );
+                  }
+
+                  if (slot.isOralPrepDay) {
+                    return (
+                      <div
+                        key={exam.id}
+                        className="p-3.5 rounded-lg bg-indigo-50/50 border border-indigo-200 space-y-1.5"
+                      >
+                        <div className="text-indigo-950 font-bold text-xs">
+                          PREPARAZIONE ORALE: {exam.title}
+                        </div>
+                        <p className="text-xs text-indigo-900">
+                          Finestra tra scritto ({formatItalianDate(exam.examDate)}) e orale ({exam.oralExamDate ? formatItalianDate(exam.oralExamDate) : ''}): focus su teoremi, dimostrazioni e formulario.
+                        </p>
+                      </div>
+                    );
+                  }
+
+                  if (slot.isBufferDay) {
+                    return (
+                      <div
+                        key={exam.id}
+                        className="p-3.5 rounded-lg bg-indigo-50 border border-indigo-200 space-y-2"
+                      >
+                        <div className="flex items-center gap-2 text-indigo-950 font-bold text-xs">
+                          <ShieldCheck className="w-4 h-4 text-indigo-700 shrink-0" />
+                          <span>CUSCINETTO RIPASSO: {exam.title}</span>
+                        </div>
+                        <p className="text-xs text-indigo-900">
+                          Giornata pre-esame riservata a ripasso orale, schemi e citazioni del professore (<strong>0 pagine nuove</strong> assegnate). Puoi modificarne la durata nella scheda Programma & Pagine.
+                        </p>
+                      </div>
+                    );
+                  }
+
+                  if (slot.isRestDay) {
+                    return (
+                      <div
+                        key={exam.id}
+                        className="p-3.5 rounded-lg bg-slate-100 border border-slate-200 space-y-1.5"
+                      >
+                        <div className="text-slate-900 font-bold text-xs">
+                          RIPOSO / REPARTO FISSO: {exam.title}
+                        </div>
+                        <p className="text-xs text-slate-600">
+                          Giornata impostata allo 0% nel ritmo settimanale (<strong>0 pagine pianificate</strong>).
                         </p>
                       </div>
                     );
@@ -436,7 +658,8 @@ export const CalendarScheduleView: React.FC<CalendarScheduleViewProps> = ({
                             {exam.title}
                           </h4>
                           <div className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5">
-                            Quota prevista: <strong>{slot.plannedPages} pag.</strong> · Fatte:{' '}
+                            Quota prevista: <strong>{slot.plannedPages} pag.</strong>
+                            {slot.dayCapacityFactor === 0.5 ? ' (Tirocinio 50%)' : ''} · Fatte:{' '}
                             <strong>{slot.pagesCompleted} pag.</strong>
                           </div>
                         </div>
@@ -455,45 +678,72 @@ export const CalendarScheduleView: React.FC<CalendarScheduleViewProps> = ({
                       </div>
 
                       {!slot.skipped && (
-                        <div className="flex items-center justify-between gap-2 pt-1">
-                          <label
-                            htmlFor={`cal-pages-${exam.id}`}
-                            className="text-xs text-slate-600"
-                          >
-                            Pagine effettive:
-                          </label>
-                          <div className="flex items-center gap-1">
-                            <input
-                              id={`cal-pages-${exam.id}`}
-                              type="number"
-                              min={0}
-                              max={exam.totalPages * exam.repetitions}
-                              value={slot.pagesCompleted}
-                              onChange={(e) => {
-                                const val = Math.max(0, parseInt(e.target.value, 10) || 0);
-                                onUpdateDailyPages(exam.id, selectedDate, val, true);
-                              }}
-                              className="w-16 px-2 py-1 text-xs font-mono font-bold tabular-nums text-center border border-slate-300 rounded bg-white text-slate-900"
-                            />
-                            {slot.plannedPages > 0 &&
-                              slot.pagesCompleted !== slot.plannedPages && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    onUpdateDailyPages(
-                                      exam.id,
-                                      selectedDate,
-                                      slot.plannedPages,
-                                      true
-                                    )
-                                  }
-                                  title="Imposta uguale alla quota prevista"
-                                  className="px-2 py-1 text-[11px] font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded"
-                                >
-                                  ={slot.plannedPages}p
-                                </button>
-                              )}
+                        <div className="space-y-2 pt-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <label
+                              htmlFor={`cal-pages-${exam.id}`}
+                              className="text-xs text-slate-600"
+                            >
+                              Pagine effettive:
+                            </label>
+                            <div className="flex items-center gap-1">
+                              <input
+                                id={`cal-pages-${exam.id}`}
+                                type="number"
+                                min={0}
+                                max={exam.totalPages * exam.repetitions}
+                                value={slot.pagesCompleted}
+                                onChange={(e) => {
+                                  const val = Math.max(0, parseInt(e.target.value, 10) || 0);
+                                  onUpdateDailyPages(exam.id, selectedDate, val, true);
+                                }}
+                                className="w-16 px-2 py-1 text-xs font-mono font-bold tabular-nums text-center border border-slate-300 rounded bg-white text-slate-900"
+                              />
+                              {slot.plannedPages > 0 &&
+                                slot.pagesCompleted !== slot.plannedPages && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onUpdateDailyPages(
+                                        exam.id,
+                                        selectedDate,
+                                        slot.plannedPages,
+                                        true
+                                      )
+                                    }
+                                    title="Imposta uguale alla quota prevista"
+                                    className="px-2 py-1 text-[11px] font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded"
+                                  >
+                                    ={slot.plannedPages}p
+                                  </button>
+                                )}
+                            </div>
                           </div>
+
+                          {(exam.studyMode === 'ingegneria' || (exam.totalExercises ?? 0) > 0) && (
+                            <div className="flex items-center justify-between gap-2">
+                              <label
+                                htmlFor={`cal-ex-${exam.id}`}
+                                className="text-xs text-indigo-800"
+                              >
+                                Esercizi svolti (prev. {slot.plannedExercises}):
+                              </label>
+                              <input
+                                id={`cal-ex-${exam.id}`}
+                                type="number"
+                                min={0}
+                                max={500}
+                                value={slot.exercisesCompleted}
+                                onChange={(e) => {
+                                  const val = Math.max(0, parseInt(e.target.value, 10) || 0);
+                                  onUpdateDailyEngineeringProgress(exam.id, selectedDate, {
+                                    exercisesCompleted: val,
+                                  });
+                                }}
+                                className="w-16 px-2 py-1 text-xs font-mono font-bold tabular-nums text-center border border-indigo-200 rounded bg-indigo-50/40 text-indigo-950"
+                              />
+                            </div>
+                          )}
                         </div>
                       )}
 
@@ -570,7 +820,9 @@ export const CalendarScheduleView: React.FC<CalendarScheduleViewProps> = ({
                     key={slot.date}
                     className={`hover:bg-slate-50 ${
                       slot.isToday ? 'bg-blue-50/40 font-medium' : ''
-                    } ${slot.isExamDay ? 'bg-rose-50/60' : ''}`}
+                    } ${slot.isExamDay ? 'bg-rose-50/60' : ''} ${
+                      slot.isBufferDay ? 'bg-indigo-50/40' : ''
+                    }`}
                   >
                     <td className="py-2.5 px-3 font-mono tabular-nums text-slate-900">
                       {formatItalianDate(slot.date, true)}
@@ -583,7 +835,25 @@ export const CalendarScheduleView: React.FC<CalendarScheduleViewProps> = ({
                     <td className="py-2.5 px-3">
                       {slot.isExamDay ? (
                         <span className="font-bold text-rose-700">
-                          GIORNO D’ESAME (Escluso dallo studio)
+                          {activeTablePlan.engineeringSummary
+                            ? 'PROVA SCRITTA (Esclusa dallo studio)'
+                            : 'GIORNO D’ESAME (Escluso dallo studio)'}
+                        </span>
+                      ) : slot.isOralExamDay ? (
+                        <span className="font-bold text-indigo-800">
+                          PROVA ORALE
+                        </span>
+                      ) : slot.isOralPrepDay ? (
+                        <span className="font-semibold text-indigo-700">
+                          Preparazione Orale · Teoremi & Dimostrazioni
+                        </span>
+                      ) : slot.isBufferDay ? (
+                        <span className="font-semibold text-indigo-800">
+                          Cuscinetto Ripasso Pre-Esame (0 pag. nuove)
+                        </span>
+                      ) : slot.isRestDay ? (
+                        <span className="font-medium text-slate-600">
+                          Riposo / Reparto fisso (0 pag. pianificate)
                         </span>
                       ) : slot.skipped ? (
                         <span className="text-amber-800 font-medium">
@@ -599,46 +869,64 @@ export const CalendarScheduleView: React.FC<CalendarScheduleViewProps> = ({
                         </span>
                       ) : slot.isPast ? (
                         <span className="text-slate-400">Nessuna pagina registrata</span>
+                      ) : slot.dayCapacityFactor === 0.5 ? (
+                        <span className="text-amber-800 font-medium">
+                          Pianificato · Tirocinio / Lezioni (50%)
+                        </span>
                       ) : (
                         <span className="text-slate-600">Pianificato</span>
                       )}
                     </td>
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-900">
-                      {slot.isExamDay ? '0 pag.' : `${slot.plannedPages} pag.`}
+                      {slot.isExamDay || slot.isOralExamDay || slot.isOralPrepDay || slot.isBufferDay || slot.isRestDay
+                        ? '0 pag.'
+                        : `${slot.plannedPages} pag.${
+                            slot.plannedExercises > 0 ? ` · ${slot.plannedExercises} ex.` : ''
+                          }`}
                     </td>
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums font-bold text-slate-900">
-                      {slot.isExamDay ? '—' : `${slot.pagesCompleted} pag.`}
+                      {slot.isExamDay || slot.isOralExamDay
+                        ? '—'
+                        : `${slot.pagesCompleted} pag.${
+                            activeTablePlan.engineeringSummary
+                              ? ` · ${slot.exercisesCompleted} ex.`
+                              : ''
+                          }`}
                     </td>
                     <td className="py-2.5 px-3 text-right">
-                      {!slot.isExamDay && (
-                        <div className="inline-flex items-center gap-1.5">
-                          {!slot.skipped && slot.plannedPages > 0 && (
+                      {!slot.isExamDay &&
+                        !slot.isOralExamDay &&
+                        !slot.isOralPrepDay &&
+                        !slot.isBufferDay &&
+                        !slot.isRestDay && (
+                          <div className="inline-flex items-center gap-1.5">
+                            {!slot.skipped && slot.plannedPages > 0 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onUpdateDailyPages(
+                                    activeTableExam.id,
+                                    slot.date,
+                                    slot.plannedPages,
+                                    true
+                                  )
+                                }
+                                className="px-2 py-1 text-[11px] font-medium text-emerald-800 bg-emerald-50 hover:bg-emerald-100 rounded"
+                              >
+                                Segna {slot.plannedPages}p
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() =>
-                                onUpdateDailyPages(
-                                  activeTableExam.id,
-                                  slot.date,
-                                  slot.plannedPages,
-                                  true
-                                )
+                                onToggleSkipDay(activeTableExam.id, slot.date)
                               }
-                              className="px-2 py-1 text-[11px] font-medium text-emerald-800 bg-emerald-50 hover:bg-emerald-100 rounded"
+                              className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded"
                             >
-                              Segna {slot.plannedPages}p
+                              {slot.skipped ? 'Ripristina' : 'Salta giorno'}
                             </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onToggleSkipDay(activeTableExam.id, slot.date)
-                            }
-                            className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded"
-                          >
-                            {slot.skipped ? 'Ripristina' : 'Salta giorno'}
-                          </button>
-                        </div>
-                      )}
+                          </div>
+                        )}
                     </td>
                   </tr>
                 ))}

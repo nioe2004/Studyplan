@@ -1,0 +1,432 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Profilo privato dell'account studente universitario con dati anagrafici, corso di laurea, codice amico e ritmo settimanale.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID del proprietario",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "firstName": {
+          "type": "string",
+          "description": "Nome dello studente",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "lastName": {
+          "type": "string",
+          "description": "Cognome dello studente",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "degreeCourse": {
+          "type": "string",
+          "description": "Corso di laurea universitario",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Email dell'account Google collegato",
+          "maxLength": 160
+        },
+        "friendCode": {
+          "type": "string",
+          "description": "Codice univoco condivisibile per inviare/ricevere richieste di amicizia",
+          "minLength": 4,
+          "maxLength": 24,
+          "pattern": "^[A-Z0-9\\-]+$"
+        },
+        "weeklyCapacity": {
+          "type": "object",
+          "description": "Mappa opzionale dei giorni settimanali (0-6) con fattore carico studio (0 riposo/reparto, 0.5 tirocinio, 1 pieno)"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp di creazione sul server"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp di ultimo aggiornamento sul server"
+        }
+      },
+      "required": ["ownerId", "firstName", "lastName", "degreeCourse", "createdAt", "updatedAt"]
+    },
+    "PublicProfile": {
+      "title": "PublicProfile",
+      "description": "Profilo pubblico privo di PII (niente email) visibile agli amici confermati per mostrare nome, cognome, corso di laurea e ritmo settimanale.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID del proprietario",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "firstName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "lastName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "degreeCourse": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "friendCode": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 24,
+          "pattern": "^[A-Z0-9\\-]+$"
+        },
+        "weeklyCapacity": {
+          "type": "object",
+          "description": "Ritmo settimanale pubblico dello studente per il calcolo coerente del piano condiviso"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "firstName", "lastName", "degreeCourse", "friendCode", "updatedAt"]
+    },
+    "FriendCodeIndex": {
+      "title": "FriendCodeIndex",
+      "description": "Indice di ricerca puntuale per Codice Amico (get diretto senza list scraping) privo di PII.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "firstName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "lastName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "degreeCourse": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "firstName", "lastName", "degreeCourse", "updatedAt"]
+    },
+    "Friendship": {
+      "title": "Friendship",
+      "description": "Relazione di amicizia bilaterale tra due account studenti. Quando status è 'accepted', entrambi hanno accesso in sola lettura al piano di studio dell'altro.",
+      "type": "object",
+      "properties": {
+        "userIds": {
+          "type": "array",
+          "description": "Coppia ordinata di 2 UID partecipanti [uidMin, uidMax]"
+        },
+        "requesterId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "recipientId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "requesterName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "requesterDegree": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "recipientName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "recipientDegree": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "accepted", "declined"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userIds", "requesterId", "recipientId", "requesterName", "requesterDegree", "recipientName", "recipientDegree", "status", "createdAt", "updatedAt"]
+    },
+    "Exam": {
+      "title": "Exam",
+      "description": "Esame universitario con pagine, ripetizioni, giorni cuscinetto, capitoli pesati per difficoltà, data appello, registro giornaliero e note.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID del proprietario",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Nome dell'esame",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "professor": {
+          "type": "string",
+          "description": "Docente o commissione",
+          "maxLength": 120
+        },
+        "cfu": {
+          "type": "number",
+          "description": "Crediti formativi universitari"
+        },
+        "color": {
+          "type": "string",
+          "enum": ["blue", "emerald", "amber", "rose", "indigo", "teal"],
+          "description": "Colore identificativo"
+        },
+        "startDate": {
+          "type": "string",
+          "description": "Data inizio studio YYYY-MM-DD",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "maxLength": 10
+        },
+        "examDate": {
+          "type": "string",
+          "description": "Data appello esame YYYY-MM-DD",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "maxLength": 10
+        },
+        "totalPages": {
+          "type": "number",
+          "description": "Numero totale di pagine del materiale"
+        },
+        "repetitions": {
+          "type": "number",
+          "description": "Numero di cicli/ripetizioni"
+        },
+        "studyMode": {
+          "type": "string",
+          "enum": ["medicina", "ingegneria"],
+          "description": "Metodo di studio dell'esame: medicina (pagine + ripetizioni) o ingegneria (teoria + esercizi + temi d'esame + scritto/orale)"
+        },
+        "oralExamDate": {
+          "type": "string",
+          "description": "Data opzionale della prova orale YYYY-MM-DD (per esami con doppia data scritto + orale)",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "maxLength": 10
+        },
+        "totalExercises": {
+          "type": "number",
+          "description": "Numero totale di esercizi numerici da svolgere prima dello scritto (0-5000)"
+        },
+        "totalPastPapers": {
+          "type": "number",
+          "description": "Numero totale di temi d'esame completi da svolgere prima dello scritto (0-500)"
+        },
+        "bufferDays": {
+          "type": "number",
+          "description": "Giorni cuscinetto pre-esame dedicati esclusivamente al ripasso (0-14)"
+        },
+        "chapters": {
+          "type": "array",
+          "description": "Lista limitata di capitoli/moduli con pagine e peso di difficoltà (bassa/media/alta)"
+        },
+        "milestones": {
+          "type": "array",
+          "description": "Lista limitata (<=100) di consegne di progetto, laboratorio, esoneri o codice con scadenza"
+        },
+        "mockExams": {
+          "type": "array",
+          "description": "Lista limitata (<=100) di simulazioni cronometrate di prove scritte con voto /30"
+        },
+        "writtenExamDurationMinutes": {
+          "type": "number",
+          "description": "Durata ufficiale della prova scritta in minuti (30-360) per il calcolo del budget tempo"
+        },
+        "exerciseTypes": {
+          "type": "array",
+          "description": "Matrice limitata (<=60) di tipologie di esercizi con contatori risolti da solo/con soluzione e tempo medio"
+        },
+        "partials": {
+          "type": "array",
+          "description": "Lista limitata (<=20) di parziali/esoneri/progetti con peso percentuale e voto"
+        },
+        "targetGrade": {
+          "type": "number",
+          "description": "Voto obiettivo finale su 30 per il calcolatore media ponderata parziali (18-30)"
+        },
+        "theoremProofs": {
+          "type": "array",
+          "description": "Checklist limitata (<=100) di dimostrazioni obbligatorie per l'orale con stato di padronanza"
+        },
+        "isBlockingPrerequisite": {
+          "type": "boolean",
+          "description": "Indica se l'esame è propedeutico/bloccante per esami successivi"
+        },
+        "unlocksExams": {
+          "type": "string",
+          "description": "Elenco testuale degli esami sbloccati dalla propedeuticità",
+          "maxLength": 200
+        },
+        "dailyLogs": {
+          "type": "object",
+          "description": "Mappa dei log giornalieri indicizzati per YYYY-MM-DD"
+        },
+        "notes": {
+          "type": "array",
+          "description": "Lista limitata di argomenti da rivedere, nuovi argomenti, note del professore, formulario/teoremi ed errori ricorrenti"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp di creazione sul server"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp di aggiornamento sul server"
+        }
+      },
+      "required": ["ownerId", "title", "professor", "cfu", "color", "startDate", "examDate", "totalPages", "repetitions", "dailyLogs", "notes", "createdAt", "updatedAt"]
+    },
+    "StudySession": {
+      "title": "StudySession",
+      "description": "Singola sessione di studio registrata dal timer o manualmente, con durata, pagine e argomenti studiati.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID del proprietario",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "examId": {
+          "type": "string",
+          "description": "ID dell'esame associato",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "examTitle": {
+          "type": "string",
+          "description": "Titolo dell'esame al momento della sessione",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "date": {
+          "type": "string",
+          "description": "Data sessione YYYY-MM-DD",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "maxLength": 10
+        },
+        "startedAt": {
+          "type": "string",
+          "description": "Orario registrazione HH:mm",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "durationMinutes": {
+          "type": "number",
+          "description": "Minuti effettivi studiati nella sessione"
+        },
+        "pagesCompleted": {
+          "type": "number",
+          "description": "Pagine completate durante la sessione"
+        },
+        "exercisesCompleted": {
+          "type": "number",
+          "description": "Esercizi completati durante la sessione (modalità Ingegneria)"
+        },
+        "mockScore": {
+          "type": "number",
+          "description": "Voto stimato su 30 in caso di simulazione prova scritta cronometrata"
+        },
+        "topicsStudied": {
+          "type": "string",
+          "description": "Argomenti studiati durante la sessione",
+          "maxLength": 500
+        },
+        "mode": {
+          "type": "string",
+          "description": "Modalità timer utilizzata",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp di creazione sul server"
+        }
+      },
+      "required": ["ownerId", "examId", "examTitle", "date", "startedAt", "durationMinutes", "pagesCompleted", "topicsStudied", "mode", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Profilo privato dello studente autenticato (include email, isolato al solo proprietario)."
+    },
+    "/users/{userId}/exams/{examId}": {
+      "schema": { "$ref": "#/entities/Exam" },
+      "description": "Esami pianificati dallo studente (modificabili solo dal proprietario; leggibili anche dagli amici con amicizia 'accepted')."
+    },
+    "/users/{userId}/sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/StudySession" },
+      "description": "Registro cronologico privato delle sessioni di studio con durata e argomenti studiati."
+    },
+    "/publicProfiles/{userId}": {
+      "schema": { "$ref": "#/entities/PublicProfile" },
+      "description": "Profilo pubblico privo di PII (nome, cognome, corso di laurea, codice amico, ritmo settimanale)."
+    },
+    "/friendCodes/{code}": {
+      "schema": { "$ref": "#/entities/FriendCodeIndex" },
+      "description": "Lookup diretto tramite Codice Amico (get esatto, list disabilitato) per inviare richieste di amicizia."
+    },
+    "/friendships/{friendshipId}": {
+      "schema": { "$ref": "#/entities/Friendship" },
+      "description": "Richieste di amicizia e relazioni accettate tra studenti (ID deterministico uidMin_uidMax)."
+    }
+  }
+}

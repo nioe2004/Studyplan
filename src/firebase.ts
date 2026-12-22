@@ -1,0 +1,695 @@
+import { initializeApp } from 'firebase/app';
+import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import {
+  getFirestore,
+  doc,
+  getDoc,
+  getDocFromServer,
+  getDocs,
+  setDoc,
+  updateDoc,
+  deleteDoc,
+  collection,
+  query,
+  where,
+  limit,
+  serverTimestamp,
+} from 'firebase/firestore';
+import firebaseConfig from '../firebase-applet-config.json';
+import type { Exam, WeeklyCapacityMap } from './utils/studyPlanner';
+import {
+  type StudySessionRecord,
+  generateFriendCode,
+} from './utils/sessionAnalytics';
+import {
+  type FriendshipRecord,
+  buildDeterministicFriendshipId,
+} from './utils/friendships';
+
+const app = initializeApp(firebaseConfig);
+export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const auth = getAuth(app);
+export const googleProvider = new GoogleAuthProvider();
+
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
+
+async function testConnection() {
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+    }
+  }
+}
+void testConnection();
+
+export interface CloudUserProfile {
+  firstName: string;
+  lastName: string;
+  degreeCourse: string;
+  email: string;
+  friendCode?: string;
+  weeklyCapacity?: WeeklyCapacityMap;
+}
+
+export interface FriendCodeLookupResult {
+  ownerId: string;
+  firstName: string;
+  lastName: string;
+  degreeCourse: string;
+  friendCode: string;
+}
+
+export interface SharedFriendPlanData {
+  ownerId: string;
+  firstName: string;
+  lastName: string;
+  degreeCourse: string;
+  weeklyCapacity?: WeeklyCapacityMap;
+  exams: Exam[];
+}
+
+const VALID_COLORS = new Set(['blue', 'emerald', 'amber', 'rose', 'indigo', 'teal']);
+
+function sanitizeId(raw: string): string {
+  const cleaned = raw.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
+  return cleaned.length > 0 ? cleaned : `id-${Date.now()}`;
+}
+
+function sanitizeFriendCode(raw: string): string {
+  return (raw || '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9\-]/g, '')
+    .slice(0, 24);
+}
+
+function clampString(val: string, maxLen: number): string {
+  return (val || '').trim().slice(0, maxLen);
+}
+
+function parseWeeklyCapacity(raw: unknown): WeeklyCapacityMap | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const out: WeeklyCapacityMap = {};
+  for (let d = 0; d <= 6; d++) {
+    const val = (raw as Record<string, unknown>)[String(d)];
+    if (val === 0 || val === 0.5 || val === 1) {
+      out[d] = val;
+    } else {
+      out[d] = 1;
+    }
+  }
+  return out;
+}
+
+function serializeWeeklyCapacity(map?: WeeklyCapacityMap): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (let d = 0; d <= 6; d++) {
+    const val = map?.[d];
+    out[String(d)] = val === 0 || val === 0.5 || val === 1 ? val : 1;
+  }
+  return out;
+}
+
+export async function loadCloudAccountData(uid: string): Promise<{
+  profile: CloudUserProfile | null;
+  exams: Exam[];
+  sessions: StudySessionRecord[];
+}> {
+  const userPath = `users/${uid}`;
+  let profile: CloudUserProfile | null = null;
+  try {
+    const snap = await getDoc(doc(db, 'users', uid));
+    if (snap.exists()) {
+      const data = snap.data();
+      const firstName = String(data.firstName || '');
+      profile = {
+        firstName,
+        lastName: String(data.lastName || ''),
+        degreeCourse: String(data.degreeCourse || ''),
+        email: String(data.email || ''),
+        friendCode:
+          typeof data.friendCode === 'string' && data.friendCode.length >= 4
+            ? data.friendCode
+            : generateFriendCode(firstName, uid),
+        weeklyCapacity: parseWeeklyCapacity(data.weeklyCapacity),
+      };
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, userPath);
+  }
+
+  if (!profile) {
+    return { profile: null, exams: [], sessions: [] };
+  }
+
+  const examsPath = `users/${uid}/exams`;
+  const exams: Exam[] = [];
+  try {
+    const examsQuery = query(
+      collection(db, examsPath),
+      where('ownerId', '==', uid),
+      limit(50)
+    );
+    const snap = await getDocs(examsQuery);
+    snap.forEach((docSnap) => {
+      const d = docSnap.data();
+      exams.push({
+        id: docSnap.id,
+        title: String(d.title || ''),
+        professor: String(d.professor || ''),
+        cfu: Number(d.cfu || 6),
+        color: VALID_COLORS.has(String(d.color)) ? (d.color as Exam['color']) : 'blue',
+        studyMode: d.studyMode === 'ingegneria' ? 'ingegneria' : 'medicina',
+        startDate: String(d.startDate || ''),
+        examDate: String(d.examDate || ''),
+        oralExamDate: typeof d.oralExamDate === 'string' && d.oralExamDate.length === 10 ? d.oralExamDate : undefined,
+        totalPages: Number(d.totalPages || 100),
+        repetitions: Number(d.repetitions || 1),
+        totalExercises: Number(d.totalExercises || 0),
+        totalPastPapers: Number(d.totalPastPapers || 0),
+        bufferDays: Number(d.bufferDays || 0),
+        chapters: Array.isArray(d.chapters) ? (d.chapters as Exam['chapters']) : [],
+        milestones: Array.isArray(d.milestones) ? (d.milestones as Exam['milestones']) : [],
+        mockExams: Array.isArray(d.mockExams) ? (d.mockExams as Exam['mockExams']) : [],
+        writtenExamDurationMinutes:
+          typeof d.writtenExamDurationMinutes === 'number'
+            ? Number(d.writtenExamDurationMinutes)
+            : undefined,
+        exerciseTypes: Array.isArray(d.exerciseTypes)
+          ? (d.exerciseTypes as Exam['exerciseTypes'])
+          : [],
+        partials: Array.isArray(d.partials) ? (d.partials as Exam['partials']) : [],
+        targetGrade: typeof d.targetGrade === 'number' ? Number(d.targetGrade) : undefined,
+        theoremProofs: Array.isArray(d.theoremProofs)
+          ? (d.theoremProofs as Exam['theoremProofs'])
+          : [],
+        isBlockingPrerequisite: Boolean(d.isBlockingPrerequisite),
+        unlocksExams: typeof d.unlocksExams === 'string' ? d.unlocksExams : '',
+        dailyLogs: (d.dailyLogs as Exam['dailyLogs']) || {},
+        notes: Array.isArray(d.notes) ? (d.notes as Exam['notes']) : [],
+      });
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, examsPath);
+  }
+
+  const sessionsPath = `users/${uid}/sessions`;
+  const sessions: StudySessionRecord[] = [];
+  try {
+    const sessionsQuery = query(
+      collection(db, sessionsPath),
+      where('ownerId', '==', uid),
+      limit(200)
+    );
+    const snap = await getDocs(sessionsQuery);
+    snap.forEach((docSnap) => {
+      const d = docSnap.data();
+      sessions.push({
+        id: docSnap.id,
+        examId: String(d.examId || ''),
+        examTitle: String(d.examTitle || ''),
+        date: String(d.date || ''),
+        startedAt: String(d.startedAt || '09:00'),
+        durationMinutes: Number(d.durationMinutes || 25),
+        pagesCompleted: Number(d.pagesCompleted || 0),
+        exercisesCompleted:
+          typeof d.exercisesCompleted === 'number' ? Number(d.exercisesCompleted) : undefined,
+        mockScore: typeof d.mockScore === 'number' ? Number(d.mockScore) : undefined,
+        topicsStudied: String(d.topicsStudied || ''),
+        mode: String(d.mode || 'Pomodoro 25m'),
+      });
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, sessionsPath);
+  }
+
+  sessions.sort((a, b) =>
+    `${b.date}T${b.startedAt}`.localeCompare(`${a.date}T${a.startedAt}`)
+  );
+
+  return { profile, exams, sessions };
+}
+
+export async function saveCloudProfile(
+  uid: string,
+  profile: CloudUserProfile,
+  existsAlready: boolean
+): Promise<string> {
+  const path = `users/${uid}`;
+  const ref = doc(db, 'users', uid);
+  const firstName = clampString(profile.firstName, 80) || 'Studente';
+  const lastName = clampString(profile.lastName, 80) || 'Universitario';
+  const degreeCourse = clampString(profile.degreeCourse, 120) || 'Medicina e Chirurgia';
+  const email = clampString(profile.email, 160);
+  const friendCode =
+    sanitizeFriendCode(profile.friendCode || '') ||
+    generateFriendCode(firstName, uid);
+  const weeklyCapacity = serializeWeeklyCapacity(profile.weeklyCapacity);
+
+  try {
+    if (existsAlready) {
+      await updateDoc(ref, {
+        firstName,
+        lastName,
+        degreeCourse,
+        email,
+        friendCode,
+        weeklyCapacity,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ownerId: uid,
+        firstName,
+        lastName,
+        degreeCourse,
+        email,
+        friendCode,
+        weeklyCapacity,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    // Aggiorna anche il profilo pubblico privo di PII (/publicProfiles/{uid}) e l'indice Codice Amico
+    await setDoc(doc(db, 'publicProfiles', uid), {
+      ownerId: uid,
+      firstName,
+      lastName,
+      degreeCourse,
+      friendCode,
+      weeklyCapacity,
+      updatedAt: serverTimestamp(),
+    });
+
+    await setDoc(doc(db, 'friendCodes', friendCode), {
+      ownerId: uid,
+      firstName,
+      lastName,
+      degreeCourse,
+      updatedAt: serverTimestamp(),
+    });
+
+    return friendCode;
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      existsAlready ? OperationType.UPDATE : OperationType.CREATE,
+      path
+    );
+  }
+}
+
+export async function saveCloudExam(
+  uid: string,
+  exam: Exam,
+  existsAlready: boolean
+): Promise<void> {
+  const safeExamId = sanitizeId(exam.id);
+  const path = `users/${uid}/exams/${safeExamId}`;
+  const ref = doc(db, 'users', uid, 'exams', safeExamId);
+
+  const payload = {
+    title: clampString(exam.title, 160) || 'Esame',
+    professor: clampString(exam.professor, 120),
+    cfu: Math.min(30, Math.max(1, Math.round(exam.cfu || 6))),
+    color: VALID_COLORS.has(exam.color) ? exam.color : 'blue',
+    studyMode: exam.studyMode === 'ingegneria' ? 'ingegneria' : 'medicina',
+    startDate: exam.startDate.slice(0, 10),
+    examDate: exam.examDate.slice(0, 10),
+    oralExamDate: exam.oralExamDate ? exam.oralExamDate.slice(0, 10) : '',
+    totalPages: Math.min(20000, Math.max(1, Math.round(exam.totalPages || 1))),
+    repetitions: Math.min(20, Math.max(1, Math.round(exam.repetitions || 1))),
+    totalExercises: Math.min(5000, Math.max(0, Math.round(exam.totalExercises || 0))),
+    totalPastPapers: Math.min(500, Math.max(0, Math.round(exam.totalPastPapers || 0))),
+    bufferDays: Math.min(14, Math.max(0, Math.round(exam.bufferDays || 0))),
+    chapters: (exam.chapters || []).slice(0, 100),
+    milestones: (exam.milestones || []).slice(0, 100),
+    mockExams: (exam.mockExams || []).slice(0, 100),
+    writtenExamDurationMinutes: Math.min(
+      480,
+      Math.max(30, Math.round(exam.writtenExamDurationMinutes || 120))
+    ),
+    exerciseTypes: (exam.exerciseTypes || []).slice(0, 60),
+    partials: (exam.partials || []).slice(0, 20),
+    targetGrade: Math.min(30, Math.max(18, Math.round(exam.targetGrade || 26))),
+    theoremProofs: (exam.theoremProofs || []).slice(0, 120),
+    isBlockingPrerequisite: Boolean(exam.isBlockingPrerequisite),
+    unlocksExams: clampString(exam.unlocksExams || '', 240),
+    dailyLogs: exam.dailyLogs || {},
+    notes: (exam.notes || []).slice(0, 200),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    if (existsAlready) {
+      await updateDoc(ref, payload);
+    } else {
+      await setDoc(ref, {
+        ownerId: uid,
+        ...payload,
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      existsAlready ? OperationType.UPDATE : OperationType.CREATE,
+      path
+    );
+  }
+}
+
+export async function deleteCloudExam(uid: string, examId: string): Promise<void> {
+  const safeExamId = sanitizeId(examId);
+  const path = `users/${uid}/exams/${safeExamId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'exams', safeExamId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function saveCloudSession(
+  uid: string,
+  session: StudySessionRecord
+): Promise<void> {
+  const safeSessionId = sanitizeId(session.id);
+  const path = `users/${uid}/sessions/${safeSessionId}`;
+  const ref = doc(db, 'users', uid, 'sessions', safeSessionId);
+  try {
+    const sessionPayload: Record<string, unknown> = {
+      ownerId: uid,
+      examId: sanitizeId(session.examId),
+      examTitle: clampString(session.examTitle, 160) || 'Esame',
+      date: session.date.slice(0, 10),
+      startedAt: clampString(session.startedAt, 40) || '09:00',
+      durationMinutes: Math.min(1440, Math.max(1, Math.round(session.durationMinutes || 1))),
+      pagesCompleted: Math.min(2000, Math.max(0, Math.round(session.pagesCompleted || 0))),
+      topicsStudied: clampString(session.topicsStudied, 500),
+      mode: clampString(session.mode, 60) || 'Pomodoro 25m',
+      createdAt: serverTimestamp(),
+    };
+    if (typeof session.exercisesCompleted === 'number') {
+      sessionPayload.exercisesCompleted = Math.min(
+        500,
+        Math.max(0, Math.round(session.exercisesCompleted))
+      );
+    }
+    if (typeof session.mockScore === 'number') {
+      sessionPayload.mockScore = Math.min(31, Math.max(0, Math.round(session.mockScore)));
+    }
+    await setDoc(ref, sessionPayload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateCloudSessionTopics(
+  uid: string,
+  sessionId: string,
+  topicsStudied: string
+): Promise<void> {
+  const safeSessionId = sanitizeId(sessionId);
+  const path = `users/${uid}/sessions/${safeSessionId}`;
+  try {
+    await updateDoc(doc(db, 'users', uid, 'sessions', safeSessionId), {
+      topicsStudied: clampString(topicsStudied, 500),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteCloudSession(uid: string, sessionId: string): Promise<void> {
+  const safeSessionId = sanitizeId(sessionId);
+  const path = `users/${uid}/sessions/${safeSessionId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'sessions', safeSessionId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+// --- Amicizie Cloud & Condivisione Piano di Studio ---
+
+export async function lookupCloudFriendByCode(
+  rawCode: string
+): Promise<FriendCodeLookupResult | null> {
+  const code = sanitizeFriendCode(rawCode);
+  if (code.length < 4) return null;
+  const path = `friendCodes/${code}`;
+  try {
+    const snap = await getDoc(doc(db, 'friendCodes', code));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    return {
+      ownerId: String(d.ownerId || ''),
+      firstName: String(d.firstName || ''),
+      lastName: String(d.lastName || ''),
+      degreeCourse: String(d.degreeCourse || ''),
+      friendCode: code,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function sendCloudFriendRequest(
+  fromUid: string,
+  fromName: string,
+  fromDegree: string,
+  target: FriendCodeLookupResult
+): Promise<FriendshipRecord> {
+  const fid = buildDeterministicFriendshipId(fromUid, target.ownerId);
+  const userIds: [string, string] =
+    fromUid < target.ownerId ? [fromUid, target.ownerId] : [target.ownerId, fromUid];
+  const path = `friendships/${fid}`;
+
+  const recipientName = `${target.firstName} ${target.lastName}`.trim();
+  try {
+    await setDoc(doc(db, 'friendships', fid), {
+      userIds,
+      requesterId: fromUid,
+      recipientId: target.ownerId,
+      requesterName: clampString(fromName, 160),
+      requesterDegree: clampString(fromDegree, 120),
+      recipientName: clampString(recipientName, 160),
+      recipientDegree: clampString(target.degreeCourse, 120),
+      status: 'pending',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    return {
+      id: fid,
+      userIds,
+      requesterId: fromUid,
+      recipientId: target.ownerId,
+      requesterName: fromName,
+      requesterDegree: fromDegree,
+      recipientName,
+      recipientDegree: target.degreeCourse,
+      status: 'pending',
+      createdAt: new Date().toISOString().slice(0, 10),
+      source: 'cloud',
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function loadCloudFriendships(uid: string): Promise<FriendshipRecord[]> {
+  const path = 'friendships';
+  try {
+    const q = query(
+      collection(db, 'friendships'),
+      where('userIds', 'array-contains', uid),
+      limit(50)
+    );
+    const snap = await getDocs(q);
+    const items: FriendshipRecord[] = [];
+    snap.forEach((docSnap) => {
+      const d = docSnap.data();
+      const ids = Array.isArray(d.userIds) && d.userIds.length === 2
+        ? ([String(d.userIds[0]), String(d.userIds[1])] as [string, string])
+        : ([String(d.requesterId || ''), String(d.recipientId || '')] as [string, string]);
+      items.push({
+        id: docSnap.id,
+        userIds: ids,
+        requesterId: String(d.requesterId || ''),
+        recipientId: String(d.recipientId || ''),
+        requesterName: String(d.requesterName || ''),
+        requesterDegree: String(d.requesterDegree || ''),
+        recipientName: String(d.recipientName || ''),
+        recipientDegree: String(d.recipientDegree || ''),
+        status: (d.status as FriendshipRecord['status']) || 'pending',
+        createdAt: new Date().toISOString().slice(0, 10),
+        source: 'cloud',
+      });
+    });
+    return items;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function respondToCloudFriendRequest(
+  friendshipId: string,
+  status: 'accepted' | 'declined'
+): Promise<void> {
+  const safeId = sanitizeId(friendshipId);
+  const path = `friendships/${safeId}`;
+  try {
+    await updateDoc(doc(db, 'friendships', safeId), {
+      status,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function removeCloudFriendship(friendshipId: string): Promise<void> {
+  const safeId = sanitizeId(friendshipId);
+  const path = `friendships/${safeId}`;
+  try {
+    await deleteDoc(doc(db, 'friendships', safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function loadFriendSharedStudyPlan(
+  friendUid: string
+): Promise<SharedFriendPlanData | null> {
+  const safeUid = sanitizeId(friendUid);
+  const profilePath = `publicProfiles/${safeUid}`;
+  let firstName = 'Collega';
+  let lastName = '';
+  let degreeCourse = '';
+  let weeklyCapacity: WeeklyCapacityMap | undefined;
+
+  try {
+    const pSnap = await getDoc(doc(db, 'publicProfiles', safeUid));
+    if (!pSnap.exists()) return null;
+    const p = pSnap.data();
+    firstName = String(p.firstName || 'Collega');
+    lastName = String(p.lastName || '');
+    degreeCourse = String(p.degreeCourse || '');
+    weeklyCapacity = parseWeeklyCapacity(p.weeklyCapacity);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, profilePath);
+  }
+
+  const examsPath = `users/${safeUid}/exams`;
+  const exams: Exam[] = [];
+  try {
+    const q = query(
+      collection(db, examsPath),
+      where('ownerId', '==', safeUid),
+      limit(50)
+    );
+    const snap = await getDocs(q);
+    snap.forEach((docSnap) => {
+      const d = docSnap.data();
+      exams.push({
+        id: docSnap.id,
+        title: String(d.title || ''),
+        professor: String(d.professor || ''),
+        cfu: Number(d.cfu || 6),
+        color: VALID_COLORS.has(String(d.color)) ? (d.color as Exam['color']) : 'blue',
+        studyMode: d.studyMode === 'ingegneria' ? 'ingegneria' : 'medicina',
+        startDate: String(d.startDate || ''),
+        examDate: String(d.examDate || ''),
+        oralExamDate: typeof d.oralExamDate === 'string' && d.oralExamDate.length === 10 ? d.oralExamDate : undefined,
+        totalPages: Number(d.totalPages || 100),
+        repetitions: Number(d.repetitions || 1),
+        totalExercises: Number(d.totalExercises || 0),
+        totalPastPapers: Number(d.totalPastPapers || 0),
+        bufferDays: Number(d.bufferDays || 0),
+        chapters: Array.isArray(d.chapters) ? (d.chapters as Exam['chapters']) : [],
+        milestones: Array.isArray(d.milestones) ? (d.milestones as Exam['milestones']) : [],
+        mockExams: Array.isArray(d.mockExams) ? (d.mockExams as Exam['mockExams']) : [],
+        writtenExamDurationMinutes:
+          typeof d.writtenExamDurationMinutes === 'number'
+            ? Number(d.writtenExamDurationMinutes)
+            : undefined,
+        exerciseTypes: Array.isArray(d.exerciseTypes)
+          ? (d.exerciseTypes as Exam['exerciseTypes'])
+          : [],
+        partials: Array.isArray(d.partials) ? (d.partials as Exam['partials']) : [],
+        targetGrade: typeof d.targetGrade === 'number' ? Number(d.targetGrade) : undefined,
+        theoremProofs: Array.isArray(d.theoremProofs)
+          ? (d.theoremProofs as Exam['theoremProofs'])
+          : [],
+        isBlockingPrerequisite: Boolean(d.isBlockingPrerequisite),
+        unlocksExams: typeof d.unlocksExams === 'string' ? d.unlocksExams : '',
+        dailyLogs: (d.dailyLogs as Exam['dailyLogs']) || {},
+        notes: Array.isArray(d.notes) ? (d.notes as Exam['notes']) : [],
+      });
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, examsPath);
+  }
+
+  return {
+    ownerId: safeUid,
+    firstName,
+    lastName,
+    degreeCourse,
+    weeklyCapacity,
+    exams,
+  };
+}

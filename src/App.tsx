@@ -1,39 +1,202 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { onAuthStateChanged, signInWithPopup, signOut, User as FirebaseUser } from 'firebase/auth';
+import { User } from 'lucide-react';
 import {
   Exam,
+  ExamChapter,
+  ExamMilestone,
+  MockWrittenExam,
   ExamPlanSummary,
   ExamTopicNote,
+  WeeklyCapacityMap,
+  DEFAULT_WEEKLY_CAPACITY,
   computeExamPlan,
   createInitialExams,
+  createPartnerDemoExams,
+  createEngineeringDemoExams,
+  createEngineeringPartnerDemoExams,
   formatISODate,
 } from './utils/studyPlanner';
+import {
+  StudentAccount,
+  StudySessionRecord,
+  createInitialSessions,
+  createEngineeringInitialSessions,
+  generateFriendCode,
+} from './utils/sessionAnalytics';
+import {
+  RecallRating,
+  computeNextReviewUpdate,
+  computeRealPaceForecast,
+  getDueReviewItems,
+} from './utils/studyInsights';
+import {
+  FriendshipRecord,
+  buildDeterministicFriendshipId,
+  partitionFriendshipsForUser,
+  getOtherParty,
+  canViewStudyPlan,
+} from './utils/friendships';
+import {
+  auth,
+  googleProvider,
+  loadCloudAccountData,
+  saveCloudProfile,
+  saveCloudExam,
+  deleteCloudExam,
+  saveCloudSession,
+  updateCloudSessionTopics,
+  deleteCloudSession,
+  loadCloudFriendships,
+  lookupCloudFriendByCode,
+  sendCloudFriendRequest,
+  respondToCloudFriendRequest,
+  removeCloudFriendship,
+  loadFriendSharedStudyPlan,
+} from './firebase';
 import { DailyOverviewView } from './components/DailyOverviewView';
 import { CalendarScheduleView } from './components/CalendarScheduleView';
 import { ExamsManagerView } from './components/ExamsManagerView';
 import { TopicNotesView } from './components/TopicNotesView';
+import { StudyLogChartsView } from './components/StudyLogChartsView';
+import { AccountManagerView } from './components/AccountManagerView';
 import { NewExamModal } from './components/NewExamModal';
+import { FriendStudyPlanModal } from './components/FriendStudyPlanModal';
 
-type ActiveTab = 'oggi' | 'calendario' | 'esami' | 'quaderno';
+type ActiveTab = 'oggi' | 'calendario' | 'esami' | 'quaderno' | 'registro' | 'account';
 
-const STORAGE_KEY = 'medplan_studio_exams_v1';
+const LEGACY_EXAMS_KEY = 'medplan_studio_exams_v1';
+const ACCOUNTS_STORAGE_KEY = 'medplan_studio_accounts_v2';
+const ACTIVE_ACCOUNT_KEY = 'medplan_studio_active_account_v2';
+const FRIENDSHIPS_STORAGE_KEY = 'medplan_studio_friendships_v1';
+
+function normalizeAccount(acc: StudentAccount): StudentAccount {
+  return {
+    ...acc,
+    friendCode: acc.friendCode || generateFriendCode(acc.firstName, acc.id),
+    weeklyCapacity: acc.weeklyCapacity || { ...DEFAULT_WEEKLY_CAPACITY },
+  };
+}
+
+function loadInitialAccounts(todayDate: string): StudentAccount[] {
+  try {
+    const saved = window.localStorage.getItem(ACCOUNTS_STORAGE_KEY);
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed.map(normalizeAccount);
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+
+  let migratedExams: Exam[] | null = null;
+  try {
+    const legacy = window.localStorage.getItem(LEGACY_EXAMS_KEY);
+    if (legacy) {
+      const parsed = JSON.parse(legacy);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        migratedExams = parsed;
+      }
+    }
+  } catch {
+    // Ignore legacy parse error
+  }
+
+  const defaultExams = migratedExams || createInitialExams(todayDate);
+  const defaultSessions = createInitialSessions(todayDate);
+
+  return [
+    normalizeAccount({
+      id: 'acc-default-1',
+      firstName: 'Elisa',
+      lastName: 'Niosi',
+      degreeCourse: 'Medicina e Chirurgia',
+      createdAt: todayDate,
+      source: 'local',
+      weeklyCapacity: { ...DEFAULT_WEEKLY_CAPACITY },
+      exams: defaultExams,
+      sessions: defaultSessions,
+    }),
+    normalizeAccount({
+      id: 'acc-partner-2',
+      firstName: 'Marco',
+      lastName: 'Conti',
+      degreeCourse: 'Medicina e Chirurgia',
+      createdAt: todayDate,
+      source: 'local',
+      weeklyCapacity: { ...DEFAULT_WEEKLY_CAPACITY, 0: 0, 3: 0.5 },
+      exams: createPartnerDemoExams(todayDate),
+      sessions: [],
+    }),
+    normalizeAccount({
+      id: 'acc-eng-3',
+      firstName: 'Luca',
+      lastName: 'Ferrari',
+      degreeCourse: 'Ingegneria Meccanica',
+      createdAt: todayDate,
+      source: 'local',
+      weeklyCapacity: { ...DEFAULT_WEEKLY_CAPACITY, 0: 0 },
+      exams: createEngineeringDemoExams(todayDate),
+      sessions: createEngineeringInitialSessions(todayDate),
+    }),
+    normalizeAccount({
+      id: 'acc-eng-partner-4',
+      firstName: 'Chiara',
+      lastName: 'Lombardi',
+      degreeCourse: 'Ingegneria Meccanica',
+      createdAt: todayDate,
+      source: 'local',
+      weeklyCapacity: { ...DEFAULT_WEEKLY_CAPACITY, 0: 0 },
+      exams: createEngineeringPartnerDemoExams(todayDate),
+      sessions: [],
+    }),
+  ];
+}
+
+function loadInitialLocalFriendships(): FriendshipRecord[] {
+  try {
+    const saved = window.localStorage.getItem(FRIENDSHIPS_STORAGE_KEY);
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {
+    // Ignore
+  }
+  return [];
+}
 
 export default function App() {
   const todayDate = useMemo(() => formatISODate(new Date()), []);
 
-  const [exams, setExams] = useState<Exam[]>(() => {
+  const [accounts, setAccounts] = useState<StudentAccount[]>(() =>
+    loadInitialAccounts(todayDate)
+  );
+  const [activeAccountId, setActiveAccountId] = useState<string>(() => {
     try {
-      const saved = window.localStorage.getItem(STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed;
-        }
-      }
+      const savedId = window.localStorage.getItem(ACTIVE_ACCOUNT_KEY);
+      if (savedId) return savedId;
     } catch {
-      // Fallback ai dati iniziali
+      // Ignore
     }
-    return createInitialExams(todayDate);
+    return 'acc-default-1';
   });
+
+  const [localFriendships, setLocalFriendships] = useState<FriendshipRecord[]>(() =>
+    loadInitialLocalFriendships()
+  );
+  const [cloudFriendships, setCloudFriendships] = useState<FriendshipRecord[]>([]);
+
+  const activeAccount = useMemo(
+    () => accounts.find((a) => a.id === activeAccountId) || accounts[0],
+    [accounts, activeAccountId]
+  );
+
+  const exams = activeAccount?.exams || [];
+  const sessions = activeAccount?.sessions || [];
+  const weeklyCapacity = activeAccount?.weeklyCapacity || DEFAULT_WEEKLY_CAPACITY;
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('oggi');
   const [selectedTimerExamId, setSelectedTimerExamId] = useState<string>(
@@ -42,46 +205,393 @@ export default function App() {
   const [selectedNotesExamId, setSelectedNotesExamId] = useState<string>(
     () => exams[0]?.id || ''
   );
+  const [notesInitialMode, setNotesInitialMode] = useState<'notes' | 'simulator'>(
+    'notes'
+  );
   const [isNewExamModalOpen, setIsNewExamModalOpen] = useState<boolean>(false);
   const [prefilledExamDate, setPrefilledExamDate] = useState<string | undefined>(
     undefined
   );
 
+  // Stato Amicizie & Visualizzazione Piano Amico
+  const [friendActionMessage, setFriendActionMessage] = useState<string | null>(null);
+  const [friendActionError, setFriendActionError] = useState<string | null>(null);
+  const [isFriendActionLoading, setIsFriendActionLoading] = useState<boolean>(false);
+  const [viewingFriendPlan, setViewingFriendPlan] = useState<{
+    isOpen: boolean;
+    friendName: string;
+    friendDegree: string;
+    exams: Exam[];
+    weeklyCapacity?: WeeklyCapacityMap;
+    isLoading: boolean;
+    errorMessage: string | null;
+  }>({
+    isOpen: false,
+    friendName: '',
+    friendDegree: '',
+    exams: [],
+    isLoading: false,
+    errorMessage: null,
+  });
+
+  // Stato Firebase Auth & Cloud Sync
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [isCloudSyncing, setIsCloudSyncing] = useState<boolean>(false);
+  const [cloudStatusMessage, setCloudStatusMessage] = useState<string | null>(null);
+  const knownCloudExamIdsRef = useRef<Set<string>>(new Set());
+  const cloudProfileExistsRef = useRef<boolean>(false);
+  const debounceExamTimersRef = useRef<Record<string, number>>({});
+
+  // Persistenza locale account e amicizie locali
   useEffect(() => {
     try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(exams));
+      const localAccounts = accounts.filter((a) => a.source === 'local');
+      if (localAccounts.length > 0) {
+        window.localStorage.setItem(ACCOUNTS_STORAGE_KEY, JSON.stringify(localAccounts));
+      }
+      if (activeAccount?.id) {
+        window.localStorage.setItem(ACTIVE_ACCOUNT_KEY, activeAccount.id);
+      }
     } catch {
       // Ignore storage quota errors
     }
-  }, [exams]);
+  }, [accounts, activeAccount?.id]);
 
-  // Calcolo in tempo reale dei piani di studio per tutti gli esami
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        FRIENDSHIPS_STORAGE_KEY,
+        JSON.stringify(localFriendships)
+      );
+    } catch {
+      // Ignore
+    }
+  }, [localFriendships]);
+
+  // Aggiorna esame selezionato per Timer e Quaderno quando cambia l'account attivo
+  useEffect(() => {
+    const firstId = exams[0]?.id || '';
+    if (!exams.some((e) => e.id === selectedTimerExamId)) {
+      setSelectedTimerExamId(firstId);
+    }
+    if (!exams.some((e) => e.id === selectedNotesExamId)) {
+      setSelectedNotesExamId(firstId);
+    }
+  }, [activeAccount?.id, exams, selectedTimerExamId, selectedNotesExamId]);
+
+  // Sottoscrizione Firebase Auth (Gate pronto prima di interrogare Firestore)
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      setFirebaseUser(user);
+      if (!user) {
+        cloudProfileExistsRef.current = false;
+        knownCloudExamIdsRef.current.clear();
+        setCloudFriendships([]);
+        setAccounts((prev) => prev.filter((a) => a.source !== 'cloud'));
+        return;
+      }
+
+      setIsCloudSyncing(true);
+      try {
+        const cloudData = await loadCloudAccountData(user.uid);
+        const cloudAccId = `cloud-${user.uid}`;
+        const displayNameParts = (user.displayName || '').trim().split(/\s+/);
+        const fallbackFirst = displayNameParts[0] || 'Studente';
+        const fallbackLast = displayNameParts.slice(1).join(' ') || 'Cloud';
+
+        if (cloudData.profile) {
+          cloudProfileExistsRef.current = true;
+          knownCloudExamIdsRef.current = new Set(cloudData.exams.map((e) => e.id));
+          const code =
+            cloudData.profile.friendCode ||
+            generateFriendCode(cloudData.profile.firstName || fallbackFirst, user.uid);
+          // Assicura sincronizzazione profilo pubblico & codice amico
+          await saveCloudProfile(
+            user.uid,
+            {
+              firstName: cloudData.profile.firstName || fallbackFirst,
+              lastName: cloudData.profile.lastName || fallbackLast,
+              degreeCourse: cloudData.profile.degreeCourse || 'Medicina e Chirurgia',
+              email: user.email || cloudData.profile.email || '',
+              friendCode: code,
+              weeklyCapacity: cloudData.profile.weeklyCapacity,
+            },
+            true
+          ).catch(() => {});
+
+          const cloudAccount: StudentAccount = normalizeAccount({
+            id: cloudAccId,
+            firstName: cloudData.profile.firstName || fallbackFirst,
+            lastName: cloudData.profile.lastName || fallbackLast,
+            degreeCourse: cloudData.profile.degreeCourse || 'Medicina e Chirurgia',
+            createdAt: todayDate,
+            source: 'cloud',
+            email: user.email || cloudData.profile.email || '',
+            friendCode: code,
+            weeklyCapacity: cloudData.profile.weeklyCapacity,
+            exams: cloudData.exams,
+            sessions: cloudData.sessions,
+          });
+
+          setAccounts((prev) => [
+            cloudAccount,
+            ...prev.filter((a) => a.id !== cloudAccId),
+          ]);
+          setActiveAccountId(cloudAccId);
+          setCloudStatusMessage(
+            `Account Cloud sincronizzato (${cloudData.exams.length} esami e ${cloudData.sessions.length} sessioni caricate).`
+          );
+        } else {
+          const code = generateFriendCode(fallbackFirst, user.uid);
+          const newProfile = {
+            firstName: fallbackFirst,
+            lastName: fallbackLast,
+            degreeCourse: 'Medicina e Chirurgia',
+            email: user.email || '',
+            friendCode: code,
+            weeklyCapacity: { ...DEFAULT_WEEKLY_CAPACITY },
+          };
+          await saveCloudProfile(user.uid, newProfile, false);
+          cloudProfileExistsRef.current = true;
+          knownCloudExamIdsRef.current = new Set();
+
+          const cloudAccount: StudentAccount = normalizeAccount({
+            id: cloudAccId,
+            firstName: newProfile.firstName,
+            lastName: newProfile.lastName,
+            degreeCourse: newProfile.degreeCourse,
+            createdAt: todayDate,
+            source: 'cloud',
+            email: newProfile.email,
+            friendCode: code,
+            weeklyCapacity: newProfile.weeklyCapacity,
+            exams: [],
+            sessions: [],
+          });
+
+          setAccounts((prev) => [
+            cloudAccount,
+            ...prev.filter((a) => a.id !== cloudAccId),
+          ]);
+          setActiveAccountId(cloudAccId);
+          setCloudStatusMessage(
+            'Account Cloud creato su Firebase. Puoi condividere il tuo Codice Amico o aggiungere subito i tuoi esami.'
+          );
+        }
+
+        const loadedFriends = await loadCloudFriendships(user.uid).catch(() => []);
+        setCloudFriendships(loadedFriends);
+      } catch {
+        setCloudStatusMessage(
+          'Impossibile completare la sincronizzazione cloud in questo momento. I dati locali restano attivi.'
+        );
+      } finally {
+        setIsCloudSyncing(false);
+      }
+    });
+
+    return () => unsubscribe();
+  }, [todayDate]);
+
+  // Helper per aggiornare l'account attualmente attivo
+  const updateActiveAccount = (updater: (acc: StudentAccount) => StudentAccount) => {
+    const targetId = activeAccount?.id;
+    if (!targetId) return;
+    setAccounts((prev) =>
+      prev.map((acc) => (acc.id === targetId ? updater(acc) : acc))
+    );
+  };
+
+  // Debounced cloud sync per modifiche agli esami
+  const scheduleCloudExamSync = (exam: Exam) => {
+    if (!firebaseUser || activeAccount?.source !== 'cloud') return;
+    const uid = firebaseUser.uid;
+    const prevTimer = debounceExamTimersRef.current[exam.id];
+    if (prevTimer) window.clearTimeout(prevTimer);
+
+    debounceExamTimersRef.current[exam.id] = window.setTimeout(() => {
+      const existsAlready = knownCloudExamIdsRef.current.has(exam.id);
+      void saveCloudExam(uid, exam, existsAlready)
+        .then(() => {
+          knownCloudExamIdsRef.current.add(exam.id);
+        })
+        .catch(() => {});
+    }, 1000);
+  };
+
+  // Calcolo in tempo reale dei piani di studio per tutti gli esami dell'account attivo (con ritmo settimanale)
   const plans = useMemo(() => {
     const map: Record<string, ExamPlanSummary> = {};
     exams.forEach((exam) => {
-      map[exam.id] = computeExamPlan(exam, todayDate);
+      map[exam.id] = computeExamPlan(exam, todayDate, weeklyCapacity);
     });
     return map;
-  }, [exams, todayDate]);
+  }, [exams, todayDate, weeklyCapacity]);
 
-  // Aggiorna pagine effettivamente studiate in un dato giorno (con rimodulazione automatica)
+  // Calcolo ritmo reale (pagine/ora), ore stimate oggi e sovrapposizioni nei prossimi 14 gg
+  const paceForecast = useMemo(
+    () => computeRealPaceForecast(exams, plans, sessions, todayDate),
+    [exams, plans, sessions, todayDate]
+  );
+
+  // Argomenti in scadenza di Ripasso Spaziato oggi
+  const dueReviewItems = useMemo(
+    () => getDueReviewItems(exams, todayDate),
+    [exams, todayDate]
+  );
+
+  // Amicizie attive per l'account corrente (mappate all'ID coerente)
+  const activeUserIdentityId =
+    activeAccount?.source === 'cloud' && firebaseUser
+      ? firebaseUser.uid
+      : activeAccount?.id || '';
+
+  const activeFriendships = useMemo(() => {
+    if (activeAccount?.source === 'cloud' && firebaseUser) {
+      return cloudFriendships;
+    }
+    return localFriendships;
+  }, [activeAccount?.source, firebaseUser, cloudFriendships, localFriendships]);
+
+  const incomingFriendRequestCount = useMemo(
+    () =>
+      partitionFriendshipsForUser(activeFriendships, activeUserIdentityId)
+        .incomingPending.length,
+    [activeFriendships, activeUserIdentityId]
+  );
+
+  // Aggiorna ritmo settimanale (giorni fissi di riposo/reparto/tirocinio)
+  const handleChangeDayCapacity = (weekday: number, nextCapacity: number) => {
+    const nextMap: WeeklyCapacityMap = {
+      ...DEFAULT_WEEKLY_CAPACITY,
+      ...weeklyCapacity,
+      [weekday]: nextCapacity,
+    };
+    updateActiveAccount((acc) => ({
+      ...acc,
+      weeklyCapacity: nextMap,
+    }));
+
+    if (firebaseUser && activeAccount?.source === 'cloud') {
+      void saveCloudProfile(
+        firebaseUser.uid,
+        {
+          firstName: activeAccount.firstName,
+          lastName: activeAccount.lastName,
+          degreeCourse: activeAccount.degreeCourse,
+          email: firebaseUser.email || activeAccount.email || '',
+          friendCode: activeAccount.friendCode,
+          weeklyCapacity: nextMap,
+        },
+        cloudProfileExistsRef.current
+      ).catch(() => {});
+    }
+  };
+
+  const handleResetWeeklyCapacity = () => {
+    const nextMap: WeeklyCapacityMap = { ...DEFAULT_WEEKLY_CAPACITY };
+    updateActiveAccount((acc) => ({
+      ...acc,
+      weeklyCapacity: nextMap,
+    }));
+    if (firebaseUser && activeAccount?.source === 'cloud') {
+      void saveCloudProfile(
+        firebaseUser.uid,
+        {
+          firstName: activeAccount.firstName,
+          lastName: activeAccount.lastName,
+          degreeCourse: activeAccount.degreeCourse,
+          email: firebaseUser.email || activeAccount.email || '',
+          friendCode: activeAccount.friendCode,
+          weeklyCapacity: nextMap,
+        },
+        cloudProfileExistsRef.current
+      ).catch(() => {});
+    }
+  };
+
+  // Gestione Capitoli pesati per difficoltà
+  const handleAddChapter = (
+    examId: string,
+    chapterData: Omit<ExamChapter, 'id' | 'completedPages'>
+  ) => {
+    const newChapter: ExamChapter = {
+      ...chapterData,
+      id: `ch-${Date.now()}`,
+      completedPages: 0,
+    };
+
+    updateActiveAccount((acc) => ({
+      ...acc,
+      exams: acc.exams.map((exam) => {
+        if (exam.id !== examId) return exam;
+        const updated: Exam = {
+          ...exam,
+          chapters: [...(exam.chapters || []), newChapter],
+        };
+        scheduleCloudExamSync(updated);
+        return updated;
+      }),
+    }));
+  };
+
+  const handleUpdateChapter = (
+    examId: string,
+    chapterId: string,
+    updates: Partial<ExamChapter>
+  ) => {
+    updateActiveAccount((acc) => ({
+      ...acc,
+      exams: acc.exams.map((exam) => {
+        if (exam.id !== examId) return exam;
+        const updated: Exam = {
+          ...exam,
+          chapters: (exam.chapters || []).map((ch) =>
+            ch.id === chapterId ? { ...ch, ...updates } : ch
+          ),
+        };
+        scheduleCloudExamSync(updated);
+        return updated;
+      }),
+    }));
+  };
+
+  const handleDeleteChapter = (examId: string, chapterId: string) => {
+    updateActiveAccount((acc) => ({
+      ...acc,
+      exams: acc.exams.map((exam) => {
+        if (exam.id !== examId) return exam;
+        const updated: Exam = {
+          ...exam,
+          chapters: (exam.chapters || []).filter((ch) => ch.id !== chapterId),
+        };
+        scheduleCloudExamSync(updated);
+        return updated;
+      }),
+    }));
+  };
+
+  // Aggiorna pagine effettivamente studiate in un dato giorno
   const handleUpdateDailyPages = (
     examId: string,
     date: string,
     pagesCompleted: number,
     confirmed = true
   ) => {
-    setExams((prev) =>
-      prev.map((exam) => {
+    updateActiveAccount((acc) => ({
+      ...acc,
+      exams: acc.exams.map((exam) => {
         if (exam.id !== examId) return exam;
         const existingLog = exam.dailyLogs[date];
-        return {
+        const updated: Exam = {
           ...exam,
           dailyLogs: {
             ...exam.dailyLogs,
             [date]: {
               date,
               pagesCompleted: Math.max(0, pagesCompleted),
+              exercisesCompleted: existingLog?.exercisesCompleted ?? 0,
+              pastPapersCompleted: existingLog?.pastPapersCompleted ?? 0,
               skipped: false,
               confirmed,
               studyMinutes: existingLog?.studyMinutes ?? 0,
@@ -89,18 +599,160 @@ export default function App() {
             },
           },
         };
-      })
-    );
+        scheduleCloudExamSync(updated);
+        return updated;
+      }),
+    }));
+  };
+
+  // Aggiorna esercizi e temi d'esame svolti in un dato giorno (Modalità Ingegneria)
+  const handleUpdateDailyEngineeringProgress = (
+    examId: string,
+    date: string,
+    updates: { exercisesCompleted?: number; pastPapersCompleted?: number }
+  ) => {
+    updateActiveAccount((acc) => ({
+      ...acc,
+      exams: acc.exams.map((exam) => {
+        if (exam.id !== examId) return exam;
+        const existingLog = exam.dailyLogs[date];
+        const nextExercises =
+          updates.exercisesCompleted !== undefined
+            ? Math.max(0, updates.exercisesCompleted)
+            : existingLog?.exercisesCompleted ?? 0;
+        const nextPastPapers =
+          updates.pastPapersCompleted !== undefined
+            ? Math.max(0, updates.pastPapersCompleted)
+            : existingLog?.pastPapersCompleted ?? 0;
+        const updated: Exam = {
+          ...exam,
+          dailyLogs: {
+            ...exam.dailyLogs,
+            [date]: {
+              date,
+              pagesCompleted: existingLog?.skipped ? 0 : existingLog?.pagesCompleted ?? 0,
+              exercisesCompleted: nextExercises,
+              pastPapersCompleted: nextPastPapers,
+              skipped: false,
+              confirmed: true,
+              studyMinutes: existingLog?.studyMinutes ?? 0,
+              note: existingLog?.note,
+            },
+          },
+        };
+        scheduleCloudExamSync(updated);
+        return updated;
+      }),
+    }));
+  };
+
+  // Gestione Milestone di Progetto / Laboratorio / Esonero (Modalità Ingegneria)
+  const handleAddMilestone = (
+    examId: string,
+    milestoneData: Omit<ExamMilestone, 'id' | 'completed'>
+  ) => {
+    const newMilestone: ExamMilestone = {
+      ...milestoneData,
+      id: `ms-${Date.now()}`,
+      completed: false,
+    };
+    updateActiveAccount((acc) => ({
+      ...acc,
+      exams: acc.exams.map((exam) => {
+        if (exam.id !== examId) return exam;
+        const updated: Exam = {
+          ...exam,
+          milestones: [...(exam.milestones || []), newMilestone],
+        };
+        scheduleCloudExamSync(updated);
+        return updated;
+      }),
+    }));
+  };
+
+  const handleToggleMilestone = (examId: string, milestoneId: string) => {
+    updateActiveAccount((acc) => ({
+      ...acc,
+      exams: acc.exams.map((exam) => {
+        if (exam.id !== examId) return exam;
+        const updated: Exam = {
+          ...exam,
+          milestones: (exam.milestones || []).map((m) =>
+            m.id === milestoneId ? { ...m, completed: !m.completed } : m
+          ),
+        };
+        scheduleCloudExamSync(updated);
+        return updated;
+      }),
+    }));
+  };
+
+  const handleDeleteMilestone = (examId: string, milestoneId: string) => {
+    updateActiveAccount((acc) => ({
+      ...acc,
+      exams: acc.exams.map((exam) => {
+        if (exam.id !== examId) return exam;
+        const updated: Exam = {
+          ...exam,
+          milestones: (exam.milestones || []).filter((m) => m.id !== milestoneId),
+        };
+        scheduleCloudExamSync(updated);
+        return updated;
+      }),
+    }));
+  };
+
+  // Registra Simulazione Prova Scritta Cronometrata (/30) e incrementa temi d'esame svolti oggi
+  const handleLogMockWrittenExam = (
+    examId: string,
+    mockData: Omit<MockWrittenExam, 'id'>
+  ) => {
+    const newMock: MockWrittenExam = {
+      ...mockData,
+      id: `mock-${Date.now()}`,
+    };
+    updateActiveAccount((acc) => ({
+      ...acc,
+      exams: acc.exams.map((exam) => {
+        if (exam.id !== examId) return exam;
+        const existingLog = exam.dailyLogs[mockData.date];
+        const currentPapers = existingLog?.skipped
+          ? 0
+          : existingLog?.pastPapersCompleted ?? 0;
+        const updated: Exam = {
+          ...exam,
+          mockExams: [...(exam.mockExams || []), newMock],
+          dailyLogs: {
+            ...exam.dailyLogs,
+            [mockData.date]: {
+              date: mockData.date,
+              pagesCompleted: existingLog?.skipped ? 0 : existingLog?.pagesCompleted ?? 0,
+              exercisesCompleted: existingLog?.skipped
+                ? 0
+                : existingLog?.exercisesCompleted ?? 0,
+              pastPapersCompleted: currentPapers + 1,
+              skipped: false,
+              confirmed: true,
+              studyMinutes: existingLog?.studyMinutes ?? 0,
+              note: existingLog?.note,
+            },
+          },
+        };
+        scheduleCloudExamSync(updated);
+        return updated;
+      }),
+    }));
   };
 
   // Segna o ripristina un giorno come "Non ho studiato" (skipped)
   const handleToggleSkipDay = (examId: string, date: string) => {
-    setExams((prev) =>
-      prev.map((exam) => {
+    updateActiveAccount((acc) => ({
+      ...acc,
+      exams: acc.exams.map((exam) => {
         if (exam.id !== examId) return exam;
         const existing = exam.dailyLogs[date];
         const nextSkipped = !existing?.skipped;
-        return {
+        const updated: Exam = {
           ...exam,
           dailyLogs: {
             ...exam.dailyLogs,
@@ -114,17 +766,20 @@ export default function App() {
             },
           },
         };
-      })
-    );
+        scheduleCloudExamSync(updated);
+        return updated;
+      }),
+    }));
   };
 
-  // Segna o ripristina un'intera data nel calendario come "Non ho studiato" su tutti gli esami attivi
+  // Segna o ripristina un'intera data nel calendario su tutti gli esami attivi
   const handleToggleSkipAllExamsOnDate = (date: string, skip: boolean) => {
-    setExams((prev) =>
-      prev.map((exam) => {
+    updateActiveAccount((acc) => ({
+      ...acc,
+      exams: acc.exams.map((exam) => {
         if (date < exam.startDate || date >= exam.examDate) return exam;
         const existing = exam.dailyLogs[date];
-        return {
+        const updated: Exam = {
           ...exam,
           dailyLogs: {
             ...exam.dailyLogs,
@@ -138,34 +793,42 @@ export default function App() {
             },
           },
         };
-      })
-    );
+        scheduleCloudExamSync(updated);
+        return updated;
+      }),
+    }));
   };
 
   // Aggiungi o togli pagine al totale di un esame
   const handleAdjustExamPages = (examId: string, delta: number) => {
-    setExams((prev) =>
-      prev.map((exam) => {
+    updateActiveAccount((acc) => ({
+      ...acc,
+      exams: acc.exams.map((exam) => {
         if (exam.id !== examId) return exam;
-        return {
+        const updated: Exam = {
           ...exam,
           totalPages: Math.max(10, exam.totalPages + delta),
         };
-      })
-    );
+        scheduleCloudExamSync(updated);
+        return updated;
+      }),
+    }));
   };
 
   // Aggiungi o togli ripetizioni a un esame
   const handleAdjustExamRepetitions = (examId: string, delta: number) => {
-    setExams((prev) =>
-      prev.map((exam) => {
+    updateActiveAccount((acc) => ({
+      ...acc,
+      exams: acc.exams.map((exam) => {
         if (exam.id !== examId) return exam;
-        return {
+        const updated: Exam = {
           ...exam,
           repetitions: Math.min(10, Math.max(1, exam.repetitions + delta)),
         };
-      })
-    );
+        scheduleCloudExamSync(updated);
+        return updated;
+      }),
+    }));
   };
 
   // Modifica generica campo esame
@@ -174,30 +837,71 @@ export default function App() {
     field: K,
     value: Exam[K]
   ) => {
-    setExams((prev) =>
-      prev.map((exam) => (exam.id === examId ? { ...exam, [field]: value } : exam))
-    );
+    updateActiveAccount((acc) => ({
+      ...acc,
+      exams: acc.exams.map((exam) => {
+        if (exam.id !== examId) return exam;
+        const updated: Exam = { ...exam, [field]: value };
+        scheduleCloudExamSync(updated);
+        return updated;
+      }),
+    }));
   };
 
-  // Registra sessione del Timer di Studio
+  // Registra sessione del Timer di Studio (supporta anche esercizi e voto simulazione scritto)
   const handleLogStudySession = (
     examId: string,
     minutes: number,
-    pagesRead: number
+    pagesRead: number,
+    topicsStudied: string,
+    modeLabel: string,
+    extra?: { exercisesCompleted?: number; mockScore?: number }
   ) => {
-    setExams((prev) =>
-      prev.map((exam) => {
+    const targetExam = exams.find((e) => e.id === examId);
+    const now = new Date();
+    const hhmm = `${String(now.getHours()).padStart(2, '0')}:${String(
+      now.getMinutes()
+    ).padStart(2, '0')}`;
+
+    const exercisesDone = Math.max(0, extra?.exercisesCompleted ?? 0);
+
+    const newSession: StudySessionRecord = {
+      id: `sess-${Date.now()}`,
+      examId,
+      examTitle: targetExam?.title || 'Esame',
+      date: todayDate,
+      startedAt: hhmm,
+      durationMinutes: Math.max(1, minutes),
+      pagesCompleted: Math.max(0, pagesRead),
+      exercisesCompleted: exercisesDone > 0 ? exercisesDone : undefined,
+      mockScore: extra?.mockScore,
+      topicsStudied:
+        topicsStudied.trim() || 'Sessione di studio registrata dal timer',
+      mode: modeLabel || 'Timer',
+    };
+
+    updateActiveAccount((acc) => ({
+      ...acc,
+      exams: acc.exams.map((exam) => {
         if (exam.id !== examId) return exam;
         const existing = exam.dailyLogs[todayDate];
         const currentPages = existing?.skipped ? 0 : existing?.pagesCompleted ?? 0;
+        const currentExercises = existing?.skipped
+          ? 0
+          : existing?.exercisesCompleted ?? 0;
+        const currentPapers = existing?.skipped
+          ? 0
+          : existing?.pastPapersCompleted ?? 0;
         const currentMinutes = existing?.studyMinutes ?? 0;
-        return {
+        const updated: Exam = {
           ...exam,
           dailyLogs: {
             ...exam.dailyLogs,
             [todayDate]: {
               date: todayDate,
               pagesCompleted: currentPages + Math.max(0, pagesRead),
+              exercisesCompleted: currentExercises + exercisesDone,
+              pastPapersCompleted: currentPapers,
               skipped: false,
               confirmed: true,
               studyMinutes: currentMinutes + Math.max(0, minutes),
@@ -205,23 +909,107 @@ export default function App() {
             },
           },
         };
-      })
-    );
+        scheduleCloudExamSync(updated);
+        return updated;
+      }),
+      sessions: [newSession, ...acc.sessions],
+    }));
+
+    if (firebaseUser && activeAccount?.source === 'cloud') {
+      void saveCloudSession(firebaseUser.uid, newSession).catch(() => {});
+    }
   };
 
-  // Crea nuovo esame
+  // Registra una sessione manuale
+  const handleAddManualSession = (sessionData: Omit<StudySessionRecord, 'id'>) => {
+    const newSession: StudySessionRecord = {
+      ...sessionData,
+      id: `sess-${Date.now()}`,
+    };
+
+    updateActiveAccount((acc) => ({
+      ...acc,
+      exams: acc.exams.map((exam) => {
+        if (exam.id !== newSession.examId) return exam;
+        const existing = exam.dailyLogs[newSession.date];
+        const currentPages = existing?.skipped ? 0 : existing?.pagesCompleted ?? 0;
+        const currentMinutes = existing?.studyMinutes ?? 0;
+        const updated: Exam = {
+          ...exam,
+          dailyLogs: {
+            ...exam.dailyLogs,
+            [newSession.date]: {
+              date: newSession.date,
+              pagesCompleted: currentPages + Math.max(0, newSession.pagesCompleted),
+              skipped: false,
+              confirmed: true,
+              studyMinutes: currentMinutes + Math.max(0, newSession.durationMinutes),
+              note: existing?.note,
+            },
+          },
+        };
+        scheduleCloudExamSync(updated);
+        return updated;
+      }),
+      sessions: [newSession, ...acc.sessions],
+    }));
+
+    if (firebaseUser && activeAccount?.source === 'cloud') {
+      void saveCloudSession(firebaseUser.uid, newSession).catch(() => {});
+    }
+  };
+
+  const handleUpdateSessionTopics = (sessionId: string, topicsStudied: string) => {
+    updateActiveAccount((acc) => ({
+      ...acc,
+      sessions: acc.sessions.map((s) =>
+        s.id === sessionId ? { ...s, topicsStudied } : s
+      ),
+    }));
+    if (firebaseUser && activeAccount?.source === 'cloud') {
+      void updateCloudSessionTopics(firebaseUser.uid, sessionId, topicsStudied).catch(
+        () => {}
+      );
+    }
+  };
+
+  const handleDeleteSession = (sessionId: string) => {
+    updateActiveAccount((acc) => ({
+      ...acc,
+      sessions: acc.sessions.filter((s) => s.id !== sessionId),
+    }));
+    if (firebaseUser && activeAccount?.source === 'cloud') {
+      void deleteCloudSession(firebaseUser.uid, sessionId).catch(() => {});
+    }
+  };
+
   const handleCreateExam = (newExam: Exam) => {
-    setExams((prev) => [...prev, newExam]);
+    updateActiveAccount((acc) => ({
+      ...acc,
+      exams: [...acc.exams, newExam],
+    }));
     setSelectedTimerExamId(newExam.id);
     setSelectedNotesExamId(newExam.id);
+    if (firebaseUser && activeAccount?.source === 'cloud') {
+      void saveCloudExam(firebaseUser.uid, newExam, false)
+        .then(() => {
+          knownCloudExamIdsRef.current.add(newExam.id);
+        })
+        .catch(() => {});
+    }
   };
 
-  // Elimina esame
   const handleDeleteExam = (examId: string) => {
-    setExams((prev) => prev.filter((e) => e.id !== examId));
+    updateActiveAccount((acc) => ({
+      ...acc,
+      exams: acc.exams.filter((e) => e.id !== examId),
+    }));
+    if (firebaseUser && activeAccount?.source === 'cloud') {
+      knownCloudExamIdsRef.current.delete(examId);
+      void deleteCloudExam(firebaseUser.uid, examId).catch(() => {});
+    }
   };
 
-  // Aggiungi nota/argomento al quaderno d'esame
   const handleAddNote = (
     examId: string,
     noteData: Omit<ExamTopicNote, 'id' | 'createdAt' | 'mastered'>
@@ -233,45 +1021,429 @@ export default function App() {
       mastered: false,
     };
 
-    setExams((prev) =>
-      prev.map((exam) =>
-        exam.id === examId
-          ? { ...exam, notes: [newNote, ...exam.notes] }
-          : exam
-      )
-    );
+    updateActiveAccount((acc) => ({
+      ...acc,
+      exams: acc.exams.map((exam) => {
+        if (exam.id !== examId) return exam;
+        const updated: Exam = { ...exam, notes: [newNote, ...exam.notes] };
+        scheduleCloudExamSync(updated);
+        return updated;
+      }),
+    }));
   };
 
   const handleToggleMastered = (examId: string, noteId: string) => {
-    setExams((prev) =>
-      prev.map((exam) =>
-        exam.id === examId
-          ? {
-              ...exam,
-              notes: exam.notes.map((n) =>
-                n.id === noteId ? { ...n, mastered: !n.mastered } : n
-              ),
-            }
-          : exam
-      )
-    );
+    updateActiveAccount((acc) => ({
+      ...acc,
+      exams: acc.exams.map((exam) => {
+        if (exam.id !== examId) return exam;
+        const updated: Exam = {
+          ...exam,
+          notes: exam.notes.map((n) =>
+            n.id === noteId ? { ...n, mastered: !n.mastered } : n
+          ),
+        };
+        scheduleCloudExamSync(updated);
+        return updated;
+      }),
+    }));
+  };
+
+  const handleRateNote = (examId: string, noteId: string, rating: RecallRating) => {
+    updateActiveAccount((acc) => ({
+      ...acc,
+      exams: acc.exams.map((exam) => {
+        if (exam.id !== examId) return exam;
+        const updated: Exam = {
+          ...exam,
+          notes: exam.notes.map((n) =>
+            n.id === noteId ? computeNextReviewUpdate(n, todayDate, rating) : n
+          ),
+        };
+        scheduleCloudExamSync(updated);
+        return updated;
+      }),
+    }));
   };
 
   const handleDeleteNote = (examId: string, noteId: string) => {
-    setExams((prev) =>
-      prev.map((exam) =>
-        exam.id === examId
-          ? {
-              ...exam,
-              notes: exam.notes.filter((n) => n.id !== noteId),
-            }
-          : exam
+    updateActiveAccount((acc) => ({
+      ...acc,
+      exams: acc.exams.map((exam) => {
+        if (exam.id !== examId) return exam;
+        const updated: Exam = {
+          ...exam,
+          notes: exam.notes.filter((n) => n.id !== noteId),
+        };
+        scheduleCloudExamSync(updated);
+        return updated;
+      }),
+    }));
+  };
+
+  // --- Gestione Amicizie (Cloud Firestore + Locale) ---
+  const handleSendFriendRequestByCode = async (rawCode: string) => {
+    if (!activeAccount) return;
+    const cleanCode = rawCode.trim().toUpperCase();
+    setFriendActionError(null);
+    setFriendActionMessage(null);
+
+    if (cleanCode === (activeAccount.friendCode || '').toUpperCase()) {
+      setFriendActionError('Non puoi inviare una richiesta di amicizia al tuo stesso account.');
+      return;
+    }
+
+    setIsFriendActionLoading(true);
+    try {
+      if (activeAccount.source === 'cloud' && firebaseUser) {
+        const target = await lookupCloudFriendByCode(cleanCode);
+        if (!target) {
+          setFriendActionError(
+            `Nessun account Cloud trovato con Codice Amico "${cleanCode}".`
+          );
+          return;
+        }
+        if (target.ownerId === firebaseUser.uid) {
+          setFriendActionError('Non puoi inviare una richiesta di amicizia a te stesso.');
+          return;
+        }
+        const fid = buildDeterministicFriendshipId(firebaseUser.uid, target.ownerId);
+        if (cloudFriendships.some((f) => f.id === fid && f.status !== 'declined')) {
+          setFriendActionError('Esiste già una richiesta o un’amicizia attiva con questo account.');
+          return;
+        }
+
+        const created = await sendCloudFriendRequest(
+          firebaseUser.uid,
+          `${activeAccount.firstName} ${activeAccount.lastName}`,
+          activeAccount.degreeCourse,
+          target
+        );
+        setCloudFriendships((prev) => [
+          created,
+          ...prev.filter((f) => f.id !== created.id),
+        ]);
+        setFriendActionMessage(
+          `Richiesta di amicizia inviata a ${target.firstName} ${target.lastName}. Appena l’accetterà, potrete vedere reciprocamente i vostri piani di studio.`
+        );
+      } else {
+        // Modalità Account Locali sul dispositivo
+        const targetAcc = accounts.find(
+          (a) =>
+            a.source === 'local' &&
+            (a.friendCode || '').toUpperCase() === cleanCode
+        );
+        if (!targetAcc) {
+          setFriendActionError(
+            `Nessun account locale trovato con codice "${cleanCode}". Per aggiungere colleghi su altri dispositivi, accedi con Google (Cloud).`
+          );
+          return;
+        }
+        const fid = buildDeterministicFriendshipId(activeAccount.id, targetAcc.id);
+        if (localFriendships.some((f) => f.id === fid && f.status !== 'declined')) {
+          setFriendActionError('Esiste già una richiesta o un’amicizia attiva con questo account.');
+          return;
+        }
+
+        const userIds: [string, string] =
+          activeAccount.id < targetAcc.id
+            ? [activeAccount.id, targetAcc.id]
+            : [targetAcc.id, activeAccount.id];
+
+        const newRecord: FriendshipRecord = {
+          id: fid,
+          userIds,
+          requesterId: activeAccount.id,
+          recipientId: targetAcc.id,
+          requesterName: `${activeAccount.firstName} ${activeAccount.lastName}`,
+          requesterDegree: activeAccount.degreeCourse,
+          recipientName: `${targetAcc.firstName} ${targetAcc.lastName}`,
+          recipientDegree: targetAcc.degreeCourse,
+          status: 'pending',
+          createdAt: todayDate,
+          source: 'local',
+        };
+        setLocalFriendships((prev) => [
+          newRecord,
+          ...prev.filter((f) => f.id !== fid),
+        ]);
+        setFriendActionMessage(
+          `Richiesta inviata a ${targetAcc.firstName} ${targetAcc.lastName}. Passa al suo account per accettarla e attivare la vista reciproca.`
+        );
+      }
+    } catch {
+      setFriendActionError(
+        'Impossibile inviare la richiesta in questo momento. Riprova tra poco.'
+      );
+    } finally {
+      setIsFriendActionLoading(false);
+    }
+  };
+
+  const handleRespondFriendRequest = async (
+    friendship: FriendshipRecord,
+    decision: 'accepted' | 'declined'
+  ) => {
+    setFriendActionError(null);
+    setFriendActionMessage(null);
+    setIsFriendActionLoading(true);
+    try {
+      if (friendship.source === 'cloud' && firebaseUser) {
+        await respondToCloudFriendRequest(friendship.id, decision);
+        setCloudFriendships((prev) =>
+          prev.map((f) => (f.id === friendship.id ? { ...f, status: decision } : f))
+        );
+      } else {
+        setLocalFriendships((prev) =>
+          prev.map((f) => (f.id === friendship.id ? { ...f, status: decision } : f))
+        );
+      }
+      setFriendActionMessage(
+        decision === 'accepted'
+          ? `Amicizia accettata con ${friendship.requesterName}! Ora potete vedere reciprocamente il piano di studio.`
+          : `Richiesta di ${friendship.requesterName} rifiutata.`
+      );
+    } catch {
+      setFriendActionError('Errore durante l’aggiornamento della richiesta.');
+    } finally {
+      setIsFriendActionLoading(false);
+    }
+  };
+
+  const handleRemoveFriendship = async (friendship: FriendshipRecord) => {
+    setFriendActionError(null);
+    setFriendActionMessage(null);
+    setIsFriendActionLoading(true);
+    try {
+      if (friendship.source === 'cloud' && firebaseUser) {
+        await removeCloudFriendship(friendship.id);
+        setCloudFriendships((prev) => prev.filter((f) => f.id !== friendship.id));
+      } else {
+        setLocalFriendships((prev) => prev.filter((f) => f.id !== friendship.id));
+      }
+      setFriendActionMessage('Collegamento rimosso: la condivisione del piano è stata revocata.');
+    } catch {
+      setFriendActionError('Errore durante la rimozione dell’amicizia.');
+    } finally {
+      setIsFriendActionLoading(false);
+    }
+  };
+
+  const handleViewFriendStudyPlan = async (friendship: FriendshipRecord) => {
+    const other = getOtherParty(friendship, activeUserIdentityId);
+    if (!canViewStudyPlan(activeFriendships, activeUserIdentityId, other.id)) {
+      setFriendActionError('L’amicizia deve essere accettata per vedere il piano di studio.');
+      return;
+    }
+
+    if (friendship.source === 'cloud' && firebaseUser) {
+      setViewingFriendPlan({
+        isOpen: true,
+        friendName: other.name,
+        friendDegree: other.degree,
+        exams: [],
+        isLoading: true,
+        errorMessage: null,
+      });
+      try {
+        const shared = await loadFriendSharedStudyPlan(other.id);
+        if (!shared) {
+          setViewingFriendPlan((prev) => ({
+            ...prev,
+            isLoading: false,
+            errorMessage: 'Piano di studio non disponibile o amicizia revocata.',
+          }));
+          return;
+        }
+        setViewingFriendPlan({
+          isOpen: true,
+          friendName: `${shared.firstName} ${shared.lastName}`.trim() || other.name,
+          friendDegree: shared.degreeCourse || other.degree,
+          exams: shared.exams,
+          weeklyCapacity: shared.weeklyCapacity,
+          isLoading: false,
+          errorMessage: null,
+        });
+      } catch {
+        setViewingFriendPlan((prev) => ({
+          ...prev,
+          isLoading: false,
+          errorMessage:
+            'Impossibile leggere il piano dal Cloud. Verifica che l’amicizia sia attiva.',
+        }));
+      }
+    } else {
+      const targetAcc = accounts.find((a) => a.id === other.id);
+      setViewingFriendPlan({
+        isOpen: true,
+        friendName: targetAcc
+          ? `${targetAcc.firstName} ${targetAcc.lastName}`
+          : other.name,
+        friendDegree: targetAcc?.degreeCourse || other.degree,
+        exams: targetAcc?.exams || [],
+        weeklyCapacity: targetAcc?.weeklyCapacity,
+        isLoading: false,
+        errorMessage: targetAcc ? null : 'Account non trovato sul dispositivo.',
+      });
+    }
+  };
+
+  // Gestione Account Studente
+  const handleSelectAccount = (accountId: string, navigateToDashboard = false) => {
+    setActiveAccountId(accountId);
+    setFriendActionError(null);
+    setFriendActionMessage(null);
+    if (navigateToDashboard) {
+      setActiveTab('oggi');
+    }
+  };
+
+  const handleCreateLocalAccount = (data: {
+    firstName: string;
+    lastName: string;
+    degreeCourse: string;
+    starterPreset: 'none' | 'medicina' | 'ingegneria';
+  }) => {
+    const newAccId = `acc-${Date.now()}`;
+    const starterExams =
+      data.starterPreset === 'medicina'
+        ? createInitialExams(todayDate)
+        : data.starterPreset === 'ingegneria'
+        ? createEngineeringDemoExams(todayDate)
+        : [];
+    const starterSessions =
+      data.starterPreset === 'medicina'
+        ? createInitialSessions(todayDate)
+        : data.starterPreset === 'ingegneria'
+        ? createEngineeringInitialSessions(todayDate)
+        : [];
+
+    const newAccount: StudentAccount = normalizeAccount({
+      id: newAccId,
+      firstName: data.firstName,
+      lastName: data.lastName,
+      degreeCourse: data.degreeCourse,
+      createdAt: todayDate,
+      source: 'local',
+      exams: starterExams,
+      sessions: starterSessions,
+    });
+
+    setAccounts((prev) => [...prev, newAccount]);
+    setActiveAccountId(newAccId);
+  };
+
+  const handleUpdateActiveAccountProfile = (data: {
+    firstName: string;
+    lastName: string;
+    degreeCourse: string;
+  }) => {
+    updateActiveAccount((acc) => ({
+      ...acc,
+      firstName: data.firstName,
+      lastName: data.lastName,
+      degreeCourse: data.degreeCourse,
+    }));
+
+    if (firebaseUser && activeAccount?.source === 'cloud') {
+      void saveCloudProfile(
+        firebaseUser.uid,
+        {
+          firstName: data.firstName,
+          lastName: data.lastName,
+          degreeCourse: data.degreeCourse,
+          email: firebaseUser.email || activeAccount.email || '',
+          friendCode: activeAccount.friendCode,
+          weeklyCapacity: activeAccount.weeklyCapacity,
+        },
+        cloudProfileExistsRef.current
       )
-    );
+        .then(() => {
+          cloudProfileExistsRef.current = true;
+          setCloudStatusMessage('Profilo aggiornato nel Cloud Firebase.');
+        })
+        .catch(() => {});
+    }
+  };
+
+  const handleDeleteLocalAccount = (accountId: string) => {
+    setAccounts((prev) => {
+      const remaining = prev.filter((a) => a.id !== accountId);
+      if (remaining.length === 0) return prev;
+      if (activeAccountId === accountId) {
+        setActiveAccountId(remaining[0].id);
+      }
+      return remaining;
+    });
+    setLocalFriendships((prev) => prev.filter((f) => !f.userIds.includes(accountId)));
+  };
+
+  const handleSignInGoogle = async () => {
+    setIsCloudSyncing(true);
+    setCloudStatusMessage(null);
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch {
+      setCloudStatusMessage(
+        'Accesso con Google annullato o bloccato dal browser. Puoi comunque usare gli account locali salvati sul dispositivo.'
+      );
+      setIsCloudSyncing(false);
+    }
+  };
+
+  const handleSignOutGoogle = async () => {
+    try {
+      await signOut(auth);
+      setCloudStatusMessage('Disconnesso da Google Cloud.');
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handlePushCurrentToCloud = async () => {
+    if (!firebaseUser || !activeAccount) return;
+    setIsCloudSyncing(true);
+    try {
+      await saveCloudProfile(
+        firebaseUser.uid,
+        {
+          firstName: activeAccount.firstName,
+          lastName: activeAccount.lastName,
+          degreeCourse: activeAccount.degreeCourse,
+          email: firebaseUser.email || '',
+          friendCode: activeAccount.friendCode,
+          weeklyCapacity: activeAccount.weeklyCapacity,
+        },
+        cloudProfileExistsRef.current
+      );
+      cloudProfileExistsRef.current = true;
+
+      for (const ex of activeAccount.exams) {
+        const existsAlready = knownCloudExamIdsRef.current.has(ex.id);
+        await saveCloudExam(firebaseUser.uid, ex, existsAlready);
+        knownCloudExamIdsRef.current.add(ex.id);
+      }
+      for (const s of activeAccount.sessions.slice(0, 50)) {
+        await saveCloudSession(firebaseUser.uid, s);
+      }
+      setCloudStatusMessage(
+        `Sincronizzati ${activeAccount.exams.length} esami e ${activeAccount.sessions.length} sessioni su Firebase.`
+      );
+    } catch {
+      setCloudStatusMessage('Errore durante il salvataggio su Firebase. Riprova tra poco.');
+    } finally {
+      setIsCloudSyncing(false);
+    }
   };
 
   const handleOpenExamNotes = (examId: string) => {
     setSelectedNotesExamId(examId);
+    setNotesInitialMode('notes');
+    setActiveTab('quaderno');
+  };
+
+  const handleOpenOralSimulator = () => {
+    setNotesInitialMode('simulator');
     setActiveTab('quaderno');
   };
 
@@ -280,10 +1452,14 @@ export default function App() {
     setIsNewExamModalOpen(true);
   };
 
+  const activeFullName = activeAccount
+    ? `${activeAccount.firstName} ${activeAccount.lastName}`
+    : 'Account';
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
-      {/* Top Bar Contract: 3 Zone (Brand 1-line | 4 Nav Links single-line | 1 Primary CTA) */}
-      <header className="flex items-center justify-between gap-8 px-6 py-4 bg-white border-b border-slate-200 sticky top-0 z-30">
+      {/* Top Bar Contract: Brand | 5 single-line nav links | Account + Nuovo Esame */}
+      <header className="no-print flex items-center justify-between gap-6 px-6 py-4 bg-white border-b border-slate-200 sticky top-0 z-30">
         <a
           href="#oggi"
           onClick={(e) => {
@@ -297,7 +1473,7 @@ export default function App() {
 
         <nav
           aria-label="Navigazione principale"
-          className="flex items-center gap-6 text-sm font-medium text-slate-600 overflow-x-auto"
+          className="flex items-center gap-5 text-sm font-medium text-slate-600 overflow-x-auto"
         >
           <button
             type="button"
@@ -334,7 +1510,10 @@ export default function App() {
           </button>
           <button
             type="button"
-            onClick={() => setActiveTab('quaderno')}
+            onClick={() => {
+              setNotesInitialMode('notes');
+              setActiveTab('quaderno');
+            }}
             className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
               activeTab === 'quaderno'
                 ? 'border-blue-600 text-slate-900 font-semibold'
@@ -343,9 +1522,40 @@ export default function App() {
           >
             Quaderno & Note
           </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('registro')}
+            className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+              activeTab === 'registro'
+                ? 'border-blue-600 text-slate-900 font-semibold'
+                : 'border-transparent hover:text-slate-900'
+            }`}
+          >
+            Registro & Grafici
+          </button>
         </nav>
 
-        <div className="flex items-center shrink-0">
+        <div className="flex items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            data-testid="topbar-account-btn"
+            onClick={() => setActiveTab('account')}
+            aria-label={`Apri gestione account e amici (${activeFullName})`}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 max-w-[210px] ${
+              activeTab === 'account'
+                ? 'bg-blue-50 text-blue-800 border-blue-200'
+                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100 hover:text-slate-900'
+            }`}
+          >
+            <User className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{activeFullName}</span>
+            {incomingFriendRequestCount > 0 && (
+              <span className="font-mono text-[11px] font-bold text-blue-700 shrink-0">
+                ({incomingFriendRequestCount})
+              </span>
+            )}
+          </button>
+
           <button
             type="button"
             onClick={() => {
@@ -366,14 +1576,19 @@ export default function App() {
             todayDate={todayDate}
             exams={exams}
             plans={plans}
+            paceForecast={paceForecast}
+            dueReviewCount={dueReviewItems.length}
             selectedTimerExamId={selectedTimerExamId || exams[0]?.id || ''}
             onSelectTimerExam={setSelectedTimerExamId}
             onUpdateDailyPages={handleUpdateDailyPages}
+            onUpdateDailyEngineeringProgress={handleUpdateDailyEngineeringProgress}
             onToggleSkipDay={handleToggleSkipDay}
             onAdjustExamPages={handleAdjustExamPages}
             onAdjustExamRepetitions={handleAdjustExamRepetitions}
             onLogStudySession={handleLogStudySession}
+            onLogMockWrittenExam={handleLogMockWrittenExam}
             onOpenExamNotes={handleOpenExamNotes}
+            onOpenOralSimulator={handleOpenOralSimulator}
             onOpenNewExamModal={() => {
               setPrefilledExamDate(undefined);
               setIsNewExamModalOpen(true);
@@ -386,7 +1601,12 @@ export default function App() {
             todayDate={todayDate}
             exams={exams}
             plans={plans}
+            weeklyCapacity={weeklyCapacity}
+            onChangeDayCapacity={handleChangeDayCapacity}
+            onResetWeeklyCapacity={handleResetWeeklyCapacity}
             onUpdateDailyPages={handleUpdateDailyPages}
+            onUpdateDailyEngineeringProgress={handleUpdateDailyEngineeringProgress}
+            onToggleMilestone={handleToggleMilestone}
             onToggleSkipDay={handleToggleSkipDay}
             onToggleSkipAllExamsOnDate={handleToggleSkipAllExamsOnDate}
             onOpenNewExamOnDate={handleOpenNewExamOnDate}
@@ -401,12 +1621,21 @@ export default function App() {
             todayDate={todayDate}
             exams={exams}
             plans={plans}
+            weeklyCapacity={weeklyCapacity}
+            onChangeDayCapacity={handleChangeDayCapacity}
+            onResetWeeklyCapacity={handleResetWeeklyCapacity}
             onOpenNewExamModal={() => {
               setPrefilledExamDate(undefined);
               setIsNewExamModalOpen(true);
             }}
             onUpdateExamField={handleUpdateExamField}
             onAdjustExamPages={handleAdjustExamPages}
+            onAddChapter={handleAddChapter}
+            onUpdateChapter={handleUpdateChapter}
+            onDeleteChapter={handleDeleteChapter}
+            onAddMilestone={handleAddMilestone}
+            onToggleMilestone={handleToggleMilestone}
+            onDeleteMilestone={handleDeleteMilestone}
             onDeleteExam={handleDeleteExam}
             onOpenExamNotes={handleOpenExamNotes}
           />
@@ -414,29 +1643,78 @@ export default function App() {
 
         {activeTab === 'quaderno' && (
           <TopicNotesView
+            todayDate={todayDate}
             exams={exams}
+            plans={plans}
             selectedExamId={selectedNotesExamId || exams[0]?.id || ''}
+            studentLabel={`${activeFullName} (${activeAccount?.degreeCourse || ''})`}
+            initialMode={notesInitialMode}
             onSelectExam={setSelectedNotesExamId}
             onAddNote={handleAddNote}
             onToggleMastered={handleToggleMastered}
+            onRateNote={handleRateNote}
             onDeleteNote={handleDeleteNote}
+          />
+        )}
+
+        {activeTab === 'registro' && (
+          <StudyLogChartsView
+            todayDate={todayDate}
+            exams={exams}
+            sessions={sessions}
+            onAddManualSession={handleAddManualSession}
+            onUpdateSessionTopics={handleUpdateSessionTopics}
+            onDeleteSession={handleDeleteSession}
+          />
+        )}
+
+        {activeTab === 'account' && (
+          <AccountManagerView
+            accounts={accounts}
+            activeAccountId={activeAccount?.id || ''}
+            currentUserIdentityId={activeUserIdentityId}
+            cloudUserEmail={firebaseUser?.email || null}
+            isCloudSyncing={isCloudSyncing}
+            cloudStatusMessage={cloudStatusMessage}
+            friendships={activeFriendships}
+            friendActionMessage={friendActionMessage}
+            friendActionError={friendActionError}
+            isFriendActionLoading={isFriendActionLoading}
+            onSelectAccount={handleSelectAccount}
+            onCreateLocalAccount={handleCreateLocalAccount}
+            onUpdateActiveAccountProfile={handleUpdateActiveAccountProfile}
+            onDeleteLocalAccount={handleDeleteLocalAccount}
+            onSignInGoogle={handleSignInGoogle}
+            onSignOutGoogle={handleSignOutGoogle}
+            onPushCurrentToCloud={handlePushCurrentToCloud}
+            onSendFriendRequestByCode={handleSendFriendRequestByCode}
+            onRespondFriendRequest={handleRespondFriendRequest}
+            onRemoveFriendship={handleRemoveFriendship}
+            onViewFriendStudyPlan={handleViewFriendStudyPlan}
           />
         )}
       </main>
 
-      {/* Footer sobrio con azione di ripristino dati demo */}
-      <footer className="border-t border-slate-200 bg-white px-6 py-4 mt-12">
+      {/* Footer sobrio con riepilogo account attivo e ripristino esami demo */}
+      <footer className="no-print border-t border-slate-200 bg-white px-6 py-4 mt-12">
         <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500">
           <span>
-            MedPlan Studio · Calcolo e rimodulazione dinamica delle pagine sui giorni utili (giorno d’esame escluso)
+            MedPlan Studio · Account attivo:{' '}
+            <strong className="text-slate-700">{activeFullName}</strong> (
+            {activeAccount?.degreeCourse})
           </span>
           <button
             type="button"
             onClick={() => {
-              const resetData = createInitialExams(todayDate);
-              setExams(resetData);
-              setSelectedTimerExamId(resetData[0]?.id || '');
-              setSelectedNotesExamId(resetData[0]?.id || '');
+              const resetExams = createInitialExams(todayDate);
+              const resetSessions = createInitialSessions(todayDate);
+              updateActiveAccount((acc) => ({
+                ...acc,
+                exams: resetExams,
+                sessions: resetSessions,
+              }));
+              setSelectedTimerExamId(resetExams[0]?.id || '');
+              setSelectedNotesExamId(resetExams[0]?.id || '');
             }}
             className="text-slate-600 hover:text-slate-900 underline"
           >
@@ -451,6 +1729,21 @@ export default function App() {
         prefilledExamDate={prefilledExamDate}
         onClose={() => setIsNewExamModalOpen(false)}
         onCreateExam={handleCreateExam}
+      />
+
+      <FriendStudyPlanModal
+        isOpen={viewingFriendPlan.isOpen}
+        todayDate={todayDate}
+        friendName={viewingFriendPlan.friendName}
+        friendDegree={viewingFriendPlan.friendDegree}
+        exams={viewingFriendPlan.exams}
+        myExams={exams}
+        weeklyCapacity={viewingFriendPlan.weeklyCapacity}
+        isLoading={viewingFriendPlan.isLoading}
+        errorMessage={viewingFriendPlan.errorMessage}
+        onClose={() =>
+          setViewingFriendPlan((prev) => ({ ...prev, isOpen: false }))
+        }
       />
     </div>
   );
